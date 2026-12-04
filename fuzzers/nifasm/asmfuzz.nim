@@ -34,11 +34,12 @@ import std / [os, osproc, strutils, random, times, strformat, parseopt, tables, 
 
 type
   Operand = object
-    kind: char         ## 'r' gpr, 'x' xmm, 'i' imm, 'm' mem, 'n' bare trailing int
+    kind: char         ## 'r' gpr, 'x' xmm, 'i' imm, 'm' mem, 'n' bare int, 'l' label, 'g' global/rodata
     bits: int          ## width for 'r' and 'm' (0 = untyped mem)
-    reg: int           ## register, or the base of a mem operand
+    signed: bool       ## signed cast `(i N)` instead of `(u N)`
+    reg: int           ## register, or the base of a mem operand (-1: no-base scaled mem)
     index, scale: int  ## mem index register (-1: none) and its scale
-    val: int           ## imm, disp or bare int
+    val: int           ## imm, disp, bare int, or global index (0:gi32 1:gu32 2:gi64 3:rf64)
     hasDisp: bool
   Instr = (string, seq[Operand])  ## mnemonic, operands
   Case = seq[Instr]
@@ -60,13 +61,21 @@ const
   Disps = [0, 1, 127, -128, 128, -129, 255, 4096, -4096, 0x7fffffff, -0x80000000, 1000, -300]
   Cond = "e z ne nz a nbe ae nb nc b nae c be na g nle ge nl l nge le ng o no s ns p np pe po".split
   SetCond = "e z ne nz a nbe ae nb nc b nae c be na g nle ge nl l nge le ng o s p".split
+  Jcc = "jmp je jz jne jnz jg jge jl jle ja jae jb jbe jo jno js jns jp jng jnge jna jnae".split
+  SysReg = "ltr rdcr0 rdcr2 rdcr3 rdcr4 rdcr8 wrcr0 wrcr3 wrcr4 wrcr8 wrds wres wrss wrfs wrgs".split
+  GlobNif = ["gi32.0", "gu32.0", "gi64.0", "rf64.0"]
+  GlobGas = ["gi32", "gu32", "gi64", "rf64"]
   Slots = "r8 r16 r32 r64 m8 m16 m32 m64 mraw i x cl".split  ## operand shapes, see `randOp`
-  Unary = "inc dec neg not push pop mul div idiv setcc clflush prefetcht0 cmpxchg8b lea".split  # bswap: needs its width, see shapePool
+  Unary = ("inc dec neg not push pop mul div idiv setcc jmp clflush clflushopt " &
+    "prefetcht0 prefetcht1 prefetcht2 prefetchnta invlpg cmpxchg8b lea").split  # bswap/lgdt/lidt: see shapePool
   Binary = ("add sub and or xor cmp test adc sbb mov shl shr sal sar rol ror rcl rcr bt bts btr btc " &
     "xchg cmpxchg xadd bsf bsr imul lea cmovcc addsd subsd mulsd divsd movsd sqrtsd comisd " &
     "addss subss mulss divss movss sqrtss comiss movapd movdqu movupd movups addpd subpd mulpd " &
     "addps subps mulps punpcklqdq movfq movfd cvtsi2sd cvtsi2ss cvttsd2si cvttss2si cvtsd2ss cvtss2sd").split
-  Nullary = "ret nop syscall mfence sfence lfence pause repmovsb repmovsw repmovsd repmovsq repstosb repstosq".split
+  Nullary = ("ret nop syscall mfence sfence lfence pause repmovsb repmovsw repmovsd repmovsq repstosb repstosq " &
+    "cli sti hlt int3 ud2 cld swapgs iretq lretq pushfq popfq cpuid rdtsc rdmsr wrmsr xgetbv xsetbv " &
+    "in8 in16 in32 out8 out16 out32").split
+  NoPtrMem = ["lea", "prefetcht0", "prefetcht1", "prefetcht2", "prefetchnta", "clflush", "clflushopt", "lgdt", "lidt", "invlpg"]
   Lockable = "add sub and or xor adc sbb xadd cmpxchg xchg btc bts btr inc dec neg not".split
   Magic = 0x5AC1635200000000  ## high half tags a marker; low half is 2*case (+1 at the end)
   Batch = 64
@@ -83,29 +92,70 @@ proc ptrOf(bits: int): string = (if bits == 8: "byte ptr " elif bits == 16: "wor
 
 proc renderOp(o: Operand): (string, string) =
   ## (nifasm, GNU as) text of one operand
+  let c = (if o.signed: "i" else: "u")
   case o.kind
-  of 'r': ((if o.bits == 64: "(" & R64[o.reg] & ")" else: &"(cast (u {o.bits}) ({R64[o.reg]}))"), regs(o.bits)[o.reg])
+  of 'r': ((if o.bits == 64: "(" & R64[o.reg] & ")" else: &"(cast ({c} {o.bits}) ({R64[o.reg]}))"), regs(o.bits)[o.reg])
   of 'x': (&"(xmm{o.reg})", &"xmm{o.reg}")
   of 'i', 'n': ($o.val, $o.val)
+  of 'g': (GlobNif[o.val], &"[rip+{GlobGas[o.val]}]")
+  of 'l': ("", "")
   else:
-    var n = "(mem (" & R64[o.reg] & ")"
-    var g = R64[o.reg]
-    if o.index >= 0:
-      n.add &" ({R64[o.index]}) {o.scale}"
-      g.add &"+{R64[o.index]}*{o.scale}"
-    if o.hasDisp:
-      n.add " " & $o.val
-      g.add (if o.val >= 0: "+" else: "") & $o.val
+    var n, g: string
+    if o.reg < 0:
+      # no-base scaled form `(mem 0 idx scale [disp])` -> `[idx*scale+disp]` (SIB base=101)
+      n = &"(mem 0 ({R64[o.index]}) {o.scale}"
+      g = &"{R64[o.index]}*{o.scale}"
+      if o.hasDisp:
+        n.add " " & $o.val
+        g.add (if o.val >= 0: "+" else: "") & $o.val
+      else: g.add "+0"
+    else:
+      n = "(mem (" & R64[o.reg] & ")"
+      g = R64[o.reg]
+      if o.index >= 0:
+        n.add &" ({R64[o.index]}) {o.scale}"
+        g.add &"+{R64[o.index]}*{o.scale}"
+      if o.hasDisp:
+        n.add " " & $o.val
+        g.add (if o.val >= 0: "+" else: "") & $o.val
     n.add ")"
-    ((if o.bits > 0: &"(cast (u {o.bits}) {n})" else: n), ptrOf(o.bits) & "[" & g & "]")
+    ((if o.bits > 0: &"(cast ({c} {o.bits}) {n})" else: n), ptrOf(o.bits) & "[" & g & "]")
 
-proc render(it: Instr): (string, string) =
+proc render(it: Instr; id = 0): (string, string) =
   ## (nifasm, GNU as) text of one instruction; translates pseudo-mnemonics
-  ## (`movfq`, `imul3`, `repmovsb`...). The as side may span several lines.
+  ## (`movfq`, `imul3`, `lea3`, `callr`, `repmovsb`...). `id` disambiguates local
+  ## labels/vars in multi-instruction cases. The as side may span several lines.
   var (mn, ops) = it
   if mn.startsWith("lock "):
-    let (n, g) = render((mn[5..^1], ops))
+    let (n, g) = render((mn[5..^1], ops), id)
     return ("(lock " & n & ")", "lock " & g)
+  # indirect register call via a typed proc-pointer local (only path to `emitCallReg`)
+  if mn == "callr":
+    let r = R64[ops[0].reg]
+    return (&"(var :f{id}.0 ({r}) fn_t.0) (prepare f{id}.0 (call))", "call " & r)
+  # forward branch to a local label: both assemblers relax over `nop` to rel8
+  if ops.len == 1 and ops[0].kind == 'l':
+    return (&"({mn} (lab L{id}.0)) (nop) (lab :L{id}.0)", &"{mn} 1f\nnop\n1:")
+  # RIP-relative lea to a local label right after it (exact disp32 = 0)
+  if mn == "lea" and ops.len == 2 and ops[1].kind == 'l':
+    let r = R64[ops[0].reg]
+    return (&"(lea ({r}) (lab L{id}.0)) (lab :L{id}.0)", &"lea {r}, [rip+1f]\n1:")
+  # 3-operand `(lea dest base disp)` form (`leaRegBase`)
+  if mn == "lea3":
+    let (d, b, v) = (R64[ops[0].reg], R64[ops[1].reg], ops[2].val)
+    return (&"(lea ({d}) ({b}) {v})", &"lea {d}, [{b}{(if v >= 0: \"+\" else: \"\")}{v}]")
+  # RIP-relative global load/store (`emitMovRipPlaceholder`: 32/64-bit signed/unsigned)
+  if mn == "gload":
+    let (r, g) = (ops[0].reg, ops[1].val)
+    let gas = if g == 0: &"movsxd {R64[r]}, dword ptr [rip+{GlobGas[g]}]"
+              elif g == 1: &"mov {R32[r]}, dword ptr [rip+{GlobGas[g]}]"
+              else: &"mov {R64[r]}, qword ptr [rip+{GlobGas[g]}]"
+    return (&"(gload ({R64[r]}) {GlobNif[g]})", gas)
+  if mn == "gstore":
+    let (r, g) = (ops[0].reg, ops[1].val)
+    let gas = if g <= 1: &"mov dword ptr [rip+{GlobGas[g]}], {R32[r]}"
+              else: &"mov qword ptr [rip+{GlobGas[g]}], {R64[r]}"
+    return (&"(gstore ({R64[r]}) {GlobNif[g]})", gas)
   var ns, gs: seq[string]
   var num = -1   # bare trailing int (a width); as has no operand for it
   var hasXmm = false
@@ -115,8 +165,10 @@ proc render(it: Instr): (string, string) =
     var (n, g) = renderOp(o)
     # an uncast `(mem ..)` is a 64-bit operand to nifasm ("(i 64)"); say so to as,
     # which otherwise calls it ambiguous or takes the register's width
-    if o.kind == 'm' and o.bits == 0 and not hasXmm and mn notin ["lea", "prefetcht0", "clflush"]:
+    if o.kind == 'm' and o.bits == 0 and not hasXmm and mn notin NoPtrMem:
       g = "qword ptr " & g
+    if o.kind == 'g' and mn in ["movsd", "movss"]:
+      g = (if mn == "movsd": "qword ptr " else: "dword ptr ") & g
     ns.add n
     if o.kind == 'n': num = o.val else: gs.add g
   # nifasm's shift/rotate count register is RCX whatever its cast: it means CL
@@ -131,6 +183,17 @@ proc render(it: Instr): (string, string) =
   var nif = "(" & mn & (if ns.len > 0: " " & ns.join(" ") else: "") & ")"
   var gm = mn
   case mn
+  of "mov":
+    # nifasm's `mov` extends narrow memory loads (`emitLoadExt`, signed or unsigned)
+    # and truncates 64-bit register stores (`emitMovToMemSized`)
+    if ops.len == 2 and ops[0].kind == 'r' and ops[0].bits == 64 and
+        ops[1].kind == 'm' and ops[1].bits in [8, 16, 32]:
+      if ops[1].signed: gm = (if ops[1].bits == 32: "movsxd" else: "movsx")
+      elif ops[1].bits == 32: gs[0] = R32[ops[0].reg]
+      else: gm = "movzx"
+    elif ops.len == 2 and ops[0].kind == 'm' and ops[0].bits in [8, 16, 32] and
+        ops[1].kind == 'r' and ops[1].bits == 64:
+      gs[1] = regs(ops[0].bits)[ops[1].reg]
   of "movfq": gm = "movq"
   of "movfd":
     gm = "movd"
@@ -151,8 +214,19 @@ proc render(it: Instr): (string, string) =
   of "imul3":
     nif = "(imul " & ns.join(" ") & ")"
     gm = "imul"
+  of "ltr": gs[0] = R16[ops[0].reg]
+  of "lretq": gm = "retfq"
+  of "in8": return ("(in8)", "in al, dx")
+  of "in16": return ("(in16)", "in ax, dx")
+  of "in32": return ("(in32)", "in eax, dx")
+  of "out8": return ("(out8)", "out dx, al")
+  of "out16": return ("(out16)", "out dx, ax")
+  of "out32": return ("(out32)", "out dx, eax")
   else:
     if mn.startsWith("rep"): gm = "rep " & mn[3..^1]
+    elif mn.startsWith("rdcr"): return (nif, &"mov {gs[0]}, {mn[2..^1]}")
+    elif mn.startsWith("wrcr"): return (nif, &"mov {mn[2..^1]}, {gs[0]}")
+    elif mn in ["wrds", "wres", "wrss", "wrfs", "wrgs"]: return (nif, &"mov {mn[2..^1]}, {R32[ops[0].reg]}")
   (nif, gm & (if gs.len > 0: " " & gs.join(", ") else: ""))
 
 proc hazard(c: Case): bool =
@@ -165,15 +239,24 @@ proc hazard(c: Case): bool =
 proc randOp(slot: string): Operand =
   case slot[0]
   of 'c': Operand(kind: 'r', bits: 8, reg: 1)
-  of 'r': Operand(kind: 'r', bits: parseInt(slot[1..^1]), reg: rng.rand(15))
+  of 'r':
+    let b = parseInt(slot[1..^1])
+    Operand(kind: 'r', bits: b, signed: b < 64 and rng.rand(1) == 0, reg: rng.rand(15))
   of 'x': Operand(kind: 'x', reg: rng.rand(15))
   of 'n': Operand(kind: 'n', val: parseInt(slot[1..^1]))
+  of 'l': Operand(kind: 'l')
+  of 'g': Operand(kind: 'g', val: (if slot.len > 1: parseInt(slot[1..^1]) else: rng.rand(2)))
+  of 'd': Operand(kind: 'i', val: rng.sample(Disps))
+  of 'u': Operand(kind: 'i', val: rng.rand((1 shl parseInt(slot[1..^1])) - 1))
   of 'i': Operand(kind: 'i', val: (if rng.rand(1.0) < 0.85: rng.sample(Imms) else: rng.rand(-1 shl 31 .. 1 shl 31)))
   else:
     var ix = rng.rand(14)
     if ix >= 4: inc ix   # rsp cannot be an index
-    Operand(kind: 'm', bits: (if slot == "mraw": 0 else: parseInt(slot[1..^1])), reg: rng.rand(15),
-       index: (if rng.rand(1.0) < 0.5: ix else: -1), scale: rng.sample([1, 2, 4, 8]),
+    let b = (if slot == "mraw": 0 else: parseInt(slot[1..^1]))
+    let noBase = rng.rand(1.0) < 0.15
+    Operand(kind: 'm', bits: b, signed: b in [8, 16, 32] and rng.rand(1) == 0,
+       reg: (if noBase: -1 else: rng.rand(15)),
+       index: (if noBase or rng.rand(1.0) < 0.5: ix else: -1), scale: rng.sample([1, 2, 4, 8]),
        hasDisp: rng.rand(13) > 0, val: rng.sample(Disps))
 
 proc instr(shape: seq[string]): Instr =
@@ -203,6 +286,18 @@ proc shapePool(): seq[seq[string]] =
     for s in ["r16", "r32", "r64"]: result.add @["bswap", s, n]
   for d in ["r16", "r32", "r64"]:
     for s in "r16 r32 r64 m16 m32 m64 mraw".split: result.add @["imul3", d, s, "i"]
+  # control flow, RIP-relative labels/globals/rodata, 3-op SSE, ring-0 system ops
+  result.add @["callr", "r64"]
+  for m in Jcc: result.add @[m, "l"]
+  result.add @["lea", "r64", "l"]
+  result.add @["lea3", "r64", "r64", "d"]
+  for m in ["gload", "gstore", "lea"]: result.add @[m, "r64", "g"]
+  result.add @["lea", "r64", "g3"]
+  for m in ["movsd", "movss"]: result.add @[m, "x", "g3"]
+  result.add @["shufps", "x", "x", "u8"]
+  for m in ["roundsd", "roundss"]: result.add @[m, "x", "x", "u4"]
+  for m in ["lgdt", "lidt"]: result.add @[m, "mraw"]
+  for m in SysReg: result.add @[m, "r64"]
 
 # ---- running the tools (one process per batch) --------------------------------------
 
@@ -228,10 +323,13 @@ proc runNifasm(cs: seq[Case]; idx: seq[int]; rs: var seq[Outcome]) =
   let src = work / "b.nif"
   let outf = work / "b.out"
   while idx.len > 0:
-    var s = "(.nif27)\n(.index)\n(stmts\n"
+    var s = "(.nif27)\n(.index)\n(stmts\n" &
+      "(type :fn_t.0 (proctype (params) (result) (clobber)))\n" &
+      "(gvar :gi32.0 (i 32))\n(gvar :gu32.0 (u 32))\n(gvar :gi64.0 (i 64))\n" &
+      "(rodata :rf64.0 \"12345678\")\n"
     for i in idx:
       var body = ""
-      for it in cs[i]: body.add " " & render(it)[0]
+      for j, it in cs[i]: body.add " " & render(it, j)[0]
       s.add &"(proc :c{i}.0 (params) (result) (clobber) (lenient) (stmts (mov (r11) {Magic + 2*i}){body} (mov (r11) {Magic + 2*i + 1})))\n"
     writeFile(src, s & ")\n")
     removeFile(outf)
@@ -266,11 +364,12 @@ proc runGas(cs: seq[Case]; idx: seq[int]; rs: var seq[Outcome]) =
   let src = work / "b.s"
   let outf = work / "b.o"
   while idx.len > 0:
-    var s = ".intel_syntax noprefix\n.text\n"
-    var owner = @[-1, -1, -1]   # line number (1-based) -> case
+    var s = ".intel_syntax noprefix\n.bss\ngi32: .zero 4\ngu32: .zero 4\ngi64: .zero 8\n.section .rodata\nrf64: .quad 0\n.text\n"
+    var owner = newSeq[int](s.count('\n') + 1)   # line number (1-based) -> case
+    for k in 0 ..< owner.len: owner[k] = -1
     for i in idx:
       var lines = @[&"mov r11, {Magic + 2*i}"]
-      for it in cs[i]: lines.add render(it)[1].splitLines
+      for j, it in cs[i]: lines.add render(it, j)[1].splitLines
       lines.add &"mov r11, {Magic + 2*i + 1}"
       for l in lines:
         s.add l & "\n"
@@ -370,6 +469,24 @@ proc immTooWide(c: Case): bool =
       if o.kind == 'i' and bits in [8, 16, 32] and
           (o.val < -(1 shl (bits - 1)) or o.val > (1 shl bits) - 1): return true
 
+proc hasGlob(c: Case): bool =
+  ## true if any operand targets a global/rodata symbol whose RIP disp32 differs
+  ## between nifasm's linked ELF and gas's unrelocated object file
+  for (_, ops) in c:
+    for o in ops:
+      if o.kind == 'g': return true
+
+proc normRip(s: string): string =
+  ## masks the patched RIP displacement and 7-byte pad REX (`emitMovRipPlaceholder`)
+  result = s
+  let h = result.find(" # ")
+  if h >= 0: result.setLen h
+  if result.startsWith("rex "): result = result[4 .. ^1]
+  let p = result.find("[rip")
+  if p >= 0:
+    let q = result.find(']', p)
+    if q > p: result = result[0 ..< p] & "[rip+SYM]" & result[q + 1 .. ^1]
+
 proc eval(cs: seq[Case]): seq[Outcome] =
   ## runs both assemblers on the batch, objdump only where the bytes differ
   result = newSeq[Outcome](cs.len)
@@ -397,6 +514,9 @@ proc eval(cs: seq[Case]): seq[Outcome] =
     let r = addr result[i]
     r.nifAsm = ds[2*j]
     r.gasAsm = ds[2*j + 1]
+    if hasGlob(cs[i]):
+      for l in r.nifAsm.mitems: l = normRip(l)
+      for l in r.gasAsm.mitems: l = normRip(l)
     # nifasm may drop a no-op (a self-move) anywhere in the sequence, so compare without as's
     var gasReal: seq[string]
     for g in r.gasAsm:
@@ -431,13 +551,16 @@ proc shrinks(o: Operand): seq[Operand] =
     result.add y
   case o.kind
   of 'r', 'x':
+    if o.kind == 'r' and o.signed: alt(signed, false)
     for i in 0..1:
       if o.reg > i and (o.kind == 'r' or i == 0): alt(reg, i)
   of 'i':
     for v in [0, 1, 5]:
       if o.val == low(int) or abs(v) < abs(o.val): alt(val, v)
   of 'm':
-    if o.index >= 0:   # no index: scale back to 1
+    if o.signed: alt(signed, false)
+    if o.reg < 0: alt(reg, 0)
+    if o.index >= 0 and o.reg >= 0:   # no index: scale back to 1
       var y = o
       (y.index, y.scale) = (-1, 1)
       result.add y
@@ -548,8 +671,8 @@ proc main() =
       let ds = disasm(@[again.nifBytes, again.gasBytes])
       (again.nifAsm, again.gasAsm) = (ds[0], ds[1])
       var nif, gas: seq[string]
-      for it in small:
-        let (a, b) = render(it)
+      for j, it in small:
+        let (a, b) = render(it, j)
         nif.add a
         gas.add b
       var sig = r.verdict & " | " & nif.join(" ")
