@@ -4,11 +4,12 @@
 ## its own seed, with all locals declared at the top so any statement can be
 ## deleted (the design of tools/difffuzz.nim). Grammar: ints, `range[0..8]`,
 ## arrays, seqs, strings, guards in the shapes the prover knows, counting
-## `while`/`for` loops, `case` ranges, offset index arithmetic, `var`/`ptr`
-## writes, seq mutation, helpers with `.requires`/`.ensures`, `{.assert.}`,
-## `{.assume.}`, `try`/`except`, and shared state (globals, a threadvar, `var`
-## params that the driver aliases, a captured local, a stashed address) with
-## barriers that really write it. Claims come from the guards in scope and are
+## `while`/`for` loops (with `{.invariant.}`), `case` ranges, offset index
+## arithmetic, `var`/`ptr` writes, seq mutation, nilable `ref`s (`nil Link`)
+## with `move` and not-nil checks, helpers with `.requires`/`.ensures`,
+## `{.assert.}`, `{.assume.}`, `try`/`except`/`finally`, and shared state
+## (globals, a threadvar, `var` params that the driver aliases, captured locals,
+## a stashed address) with barriers that really write it. Claims come from the
 ## then mutated, so true and false claims mix. Flavour A (seed mod 3 == 0)
 ## names shared state in claims and keeps the constructs of known bugs
 ## (for+break, negative `shr`, `abs`, `addr`); flavour C (seed mod 3 == 1)
@@ -57,14 +58,16 @@ type
   Node = ref object    ## a statement; a proc is the root, every subtree can be deleted
     kind: NodeKind
     fmt: string        ## nS/nChk/nFor: the statement text, `$1..` are `exprs`; nOf: the label
-    check: string      ## nChk: assert, assume, idx, pos, between, rng, rnginc, pop
-    cont: string       ## nChk: the container (idx, pop) or range variable (rnginc)
+    check: string      ## nChk: assert, assume, idx, pos, between, rng, rnginc, pop, nonnil
+    cont: string       ## nChk: container (idx, pop), range var (rnginc), or ref var (nonnil)
     fuel: string       ## nWhile: what to do once out of fuel ("" = a clean loop needs none)
     exprs: seq[Expr]
-    kids, els: seq[Node]  ## body and else branch; nCase: kids are the nOf branches
-    hasElse: bool
+    kids, els, fin: seq[Node]  ## body, else/except, and finally; nCase: kids are nOf branches
+    hasElse, hasFin: bool
     id: int            ## nChk: claim id; nProc: proc index
     step: int          ## nChk rnginc: the increment
+    inv: Expr          ## nWhile/nFor: loop invariant, nil = none
+    invId: int         ## nWhile/nFor: claim id of `inv`
     ensures: Expr      ## nProc: the postcondition, nil = none
     ensId: int         ## nProc: claim id of `ensures`
     flavour: char      ## nProc: 'A' or 'C'
@@ -132,14 +135,16 @@ proc unchecked(e: Expr): Expr =
 proc walk(n: Node): seq[Node] =
   ## `n` and every node below it, parents first (the reducer indexes nodes by this order).
   result = @[n]
-  for c in n.kids & n.els: result.add walk(c)
+  for c in n.kids & n.els & n.fin: result.add walk(c)
 proc clone(n: Node): Node =
   result = Node()
   result[] = n[]
   result.kids = @[]
   result.els = @[]
+  result.fin = @[]
   for c in n.kids: result.kids.add clone(c)
   for c in n.els: result.els.add clone(c)
+  for c in n.fin: result.fin.add clone(c)
 proc splice(l: var seq[Node]; n: Node; by: seq[Node]): bool =
   let j = l.find(n)
   if j >= 0:
@@ -148,17 +153,19 @@ proc splice(l: var seq[Node]; n: Node; by: seq[Node]): bool =
 proc subst(root, n: Node; by: seq[Node] = @[]): bool =
   ## Replaces `n` by `by` wherever it hangs below `root` (deletes it by default).
   for par in walk(root):
-    if splice(par.kids, n, by) or splice(par.els, n, by): return true
+    if splice(par.kids, n, by) or splice(par.els, n, by) or splice(par.fin, n, by): return true
 proc claims(p: Node): seq[(int, string)] =
   ## Every claim in proc `p` as (id, kind); an assume is not a claim.
   for n in walk(p):
     if n.kind == nChk and n.check != "assume": result.add (n.id, n.check)
+    if n.kind in {nWhile, nFor} and n.inv != nil: result.add (n.invId, "inv")
     for e in n.exprs:
       for c in condIds(e): result.add (c, "condidx")
   if p.ensures != nil: result.add (p.ensId, "ensures")
 proc hasClaim(n: Node; id: int): bool =
   ## Does statement `n` carry claim `id`?
-  if (n.kind == nChk and n.id == id) or (n.kind == nProc and n.ensId == id and n.ensures != nil): return true
+  if (n.kind == nChk and n.id == id) or (n.kind == nProc and n.ensId == id and n.ensures != nil) or
+      (n.kind in {nWhile, nFor} and n.invId == id and n.inv != nil): return true
   for e in n.exprs:
     if id in condIds(e): return true
 
@@ -174,6 +181,7 @@ proc claimed(n: Node): Expr =
   of "rnginc":
     let e = bin("+", leaf("int(" & n.cont & ")"), num(n.step))
     conj(cmp(">=", e, num(0)), cmp("<=", e, num(8)))
+  of "nonnil": cmp("!=", leaf(n.cont), leaf("nil"))
   else: cmp(">", leaf(n.cont & ".len"), num(0))   # pop
 
 # ---- rendering ------------------------------------------------------------------
@@ -193,6 +201,9 @@ type
   D = ref object of B
   Hold = ref object
     o: Obj
+  Link = ref object
+    val: int
+    next: nil Link
 proc needsPos(x: int): int {.requires: x > 0.} = x - 1
 proc needsRange(x, lo, hi: int): int {.requires: lo <= x and x <= hi.} = x
 proc clamp7(x: int): int {.ensures: 0 <= result and result <= 7.} =
@@ -247,6 +258,10 @@ func fclob(o: var Obj) =
 func fadd(s: var seq[int]; v: int) = s.add v
 proc risky(x: int) {.raises.} =
   if x > 3: raise Failure
+proc takesNN(x: Link): int = x.val
+proc clearRef(x: var nil Link) = x = nil
+var gn: nil Link = nil
+proc setGn(v: nil Link) = gn = v
 """
   # `bad`/`ok` record a claim. After the first failure the input is `dead`: later claims were proved
   # assuming the failed one, so they say nothing.
@@ -276,11 +291,16 @@ proc ok(id: int; c: bool): bool =
   result = c
 """
   Params = "a, b, c: int; u: uint8; s: seq[int]; t: var seq[int]; o: var Obj; ar: array[8, int]; st: string; " &
-           "n: var int; q: var Obj"
-  # Locals are declared up front so that any statement can be deleted.
-  Locals = ["var x = a", "var y = b", "var z = c", "var i = 0", "var j = 0", "var fuel = 0", "var w = u",
-            "var r: RT = 0", "var la = default(array[2..5, int])", "result = 0", "var cx = c",
-            "proc setCx(v: int) {.closure.} = cx = v", "var fn: proc (v: int) {.closure.} = setCx", "gp = addr gv"]
+           "n: var int; q: var Obj; head: nil Link; rn: var nil Link"
+  # Locals are declared up front so that any statement can be deleted; `{.used.}` keeps unused ones legal.
+  Locals = ["var x {.used.} = a", "var y {.used.} = b", "var z {.used.} = c", "var i {.used.} = 0",
+            "var j {.used.} = 0", "var fuel {.used.} = 0", "var w {.used.} = u",
+            "var r {.used.}: RT = 0", "var la {.used.} = default(array[2..5, int])", "result = 0",
+            "var cx {.used.} = c", "proc setCx(v: int) {.closure.} = cx = v",
+            "var fn {.used.}: proc (v: int) {.closure.} = setCx", "gp = addr gv",
+            "var ra {.used.}: nil Link = head", "var rb {.used.}: nil Link = nil",
+            "var rc {.used.}: nil Link = head", "proc clearRc() {.closure.} = rc = nil",
+            "var rfn {.used.}: proc () {.closure.} = clearRc"]
   # The driver: every proc on ~4000 inputs; `al` picks what `n`/`q` alias (0: nothing, 1: gv and the same
   # object behind two refs, 2: tv and go).
   Driver = """
@@ -308,14 +328,20 @@ proc drive$1() =
             var qq = Obj(f: c, g: a, items: ss[(si + 1) mod 4])
             let ha = Hold(o: Obj(f: b, g: c, cnt: (si * 2), items: ss[(si + 2) mod 4]))
             let hb = ha
+            let h0: nil Link = nil
+            let h1: nil Link = Link(val: b, next: nil)
+            let h2: nil Link = Link(val: a, next: h1)
+            let hd: nil Link = if si == 0: h0 elif si == 1: h1 else: h2
+            gn = hd
+            var rn0: nil Link = hd
             let al = $2
             var rr = 0
             if al == 0:
-              rr = p$1(a, b, c, u, ss[si], t, o, ar, sts[(si + c + 1) mod 4], nn, qq)
+              rr = p$1(a, b, c, u, ss[si], t, o, ar, sts[(si + c + 1) mod 4], nn, qq, hd, rn0)
             elif al == 1:
-              rr = p$1(a, b, c, u, ss[si], t, ha.o, ar, sts[(si + c + 1) mod 4], gv, hb.o)
+              rr = p$1(a, b, c, u, ss[si], t, ha.o, ar, sts[(si + c + 1) mod 4], gv, hb.o, hd, gn)
             else:
-              rr = p$1(a, b, c, u, ss[si], t, o, ar, sts[(si + c + 1) mod 4], tv, go)
+              rr = p$1(a, b, c, u, ss[si], t, o, ar, sts[(si + c + 1) mod 4], tv, go, hd, gn)
 $3
             if dead and not wit[lastFail]:
               wit[lastFail] = true
@@ -339,18 +365,22 @@ proc put(res: var seq[Line]; s: string; p: Node = nil; n: Node = nil) = res.add 
 # Statements under proc `p`, indented by `ind`; each line remembers its proc and node so that an error
 # message can be mapped back to the claim it is about.
 
-proc emit(n, p: Node; ind: string; oracle: bool; res: var seq[Line])
-proc emitBlock(ns: seq[Node]; p: Node; ind: string; oracle: bool; res: var seq[Line]) =
+proc emit(n, p: Node; ind: string; oracle: bool; res: var seq[Line]; loopInv: Node = nil)
+proc emitBlock(ns: seq[Node]; p: Node; ind: string; oracle: bool; res: var seq[Line]; loopInv: Node = nil) =
   if ns.len == 0: res.put(ind & "discard", p)
-  for n in ns: emit(n, p, ind, oracle, res)
+  for n in ns: emit(n, p, ind, oracle, res, loopInv)
 
-proc emit(n, p: Node; ind: string; oracle: bool; res: var seq[Line]) =
+proc emit(n, p: Node; ind: string; oracle: bool; res: var seq[Line]; loopInv: Node = nil) =
   var x: seq[string]
   for e in n.exprs: x.add render(e, oracle)
   template line(s: string) = res.put(ind & s, p, n)
-  template sub(ns: seq[Node]) = emitBlock(ns, p, ind & "  ", oracle, res)
+  template sub(ns: seq[Node]; li: Node = loopInv) = emitBlock(ns, p, ind & "  ", oracle, res, li)
   case n.kind
-  of nS: line(n.fmt % x)
+  of nS:
+    # A loop invariant must hold on every back-edge (`continue` included).
+    if oracle and loopInv != nil and loopInv.inv != nil and n.fmt == "continue":
+      res.put(ind & "if bad(" & $loopInv.invId & ", " & render(loopInv.inv, true) & "): return", p, loopInv)
+    line(n.fmt % x)
   of nChk:
     if not oracle:
       line(if n.check == "assert": "{.assert: " & x[0] & ".}"
@@ -359,22 +389,39 @@ proc emit(n, p: Node; ind: string; oracle: bool; res: var seq[Line]) =
       line("if not (" & render(claimed(n), oracle) & "): (dead = true; return)")
     else:
       line("if bad(" & $n.id & ", " & render(claimed(n), oracle) & "): return")
-      if n.check != "assert": line(n.fmt % x)
+      if n.check == "nonnil": line("if " & n.cont & " != nil: " & n.fmt % x)
+      elif n.check != "assert": line(n.fmt % x)
   of nIf, nTry:
     line(if n.kind == nIf: "if " & x[0] & ":" else: "try:")
     sub(n.kids)
     if n.hasElse:
       res.put(ind & (if n.kind == nIf: "else:" else: "except:"), p)
       sub(n.els)
+    if n.kind == nTry and n.hasFin:
+      res.put(ind & "finally:", p)
+      sub(n.fin)
   of nWhile:
+    # Loop invariant: proven on entry and at every back-edge (end of body and `continue`).
+    if oracle and n.inv != nil:
+      res.put(ind & "if bad(" & $n.invId & ", " & render(n.inv, true) & "): return", p, n)
     line("while " & x[0] & ":")
+    if not oracle and n.inv != nil:
+      res.put(ind & "  {.invariant: " & render(n.inv, false) & ".}", p, n)
     if n.fuel != "":
       res.put(ind & "  inc fuel", p)
       res.put(ind & "  if fuel > 24: " & n.fuel, p)
-    sub(n.kids)
+    sub(n.kids, n)
+    if oracle and n.inv != nil:
+      res.put(ind & "  if bad(" & $n.invId & ", " & render(n.inv, true) & "): return", p, n)
   of nFor:
+    if oracle and n.inv != nil:
+      res.put(ind & "if bad(" & $n.invId & ", " & render(n.inv, true) & "): return", p, n)
     line(n.fmt % x)
-    sub(n.kids)
+    if not oracle and n.inv != nil:
+      res.put(ind & "  {.invariant: " & render(n.inv, false) & ".}", p, n)
+    sub(n.kids, n)
+    if oracle and n.inv != nil:
+      res.put(ind & "  if bad(" & $n.invId & ", " & render(n.inv, true) & "): return", p, n)
   of nCase:
     line("case " & x[0])
     for b in n.kids:
@@ -421,9 +468,11 @@ type Gen = object
   rng: Rand
   isA: bool                             ## flavour A: shared state in claims, known-bug constructs on
   lvals: seq[string]                    ## int locations a statement may write
+  refs: seq[string]                     ## nilable Link locations (`nil Link`)
   seqs, growable, conts: seq[string]    ## seqs; those that may grow; anything indexable
   conds: seq[Expr]                      ## guards believed to hold here (invalidation ignored: that is the point)
   guarded, ptrs: seq[(string, string)]  ## (lvalue, container) a guard bounds; (ptr, target)
+  nonNil: seq[string]                   ## refs believed non-nil in scope (invalidation ignored)
   lets: seq[string]                     ## `let`s and loop variables in scope
   frozen: seq[string]                   ## must not be written: a clean loop's counter, a C try body
   loops: seq[string]                    ## enclosing loop kinds, innermost last
@@ -449,6 +498,7 @@ proc among(xs, keep: openArray[string]): seq[string] =
   for x in xs:
     if x in keep: result.add x
 proc writable(g: Gen): seq[string] = without(g.lvals, g.frozen)
+proc writableRefs(g: Gen): seq[string] = without(g.refs, g.frozen)
 proc simple(fmt: string; ex: varargs[Expr]): Node = Node(kind: nS, fmt: fmt, exprs: @ex)
 proc newCheck(g: var Gen; ck: string; ex: seq[Expr]; fmt = ""; cont = ""; step = 0): Node =
   Node(kind: nChk, check: ck, id: g.newId, exprs: ex, fmt: fmt, cont: cont, step: step)
@@ -522,6 +572,8 @@ proc mutate(g: var Gen; c: Expr): Expr =
   case c.kind
   of eCmp:
     let (l, r) = (c.args[0], c.args[1])
+    if l.str == "nil" or r.str == "nil":
+      return if q < 0.6: c else: cmp(if c.str == "==": "!=" else: "==", l, r)
     if q < 0.3: c
     elif q < 0.5:
       cmp({"<": "<=", "<=": "<", ">": ">=", ">=": ">", "==": "<=", "!=": "<"}.toTable[c.str], l, r)
@@ -537,10 +589,45 @@ proc mutate(g: var Gen; c: Expr): Expr =
   of eNot: (if q < 0.6: c else: g.mutate(c.args[0]))
   else: c
 
+proc nilCmp(g: var Gen; r: string; nn: bool): Expr =
+  ## Nil test in shapes `inferle`'s nil fact set tracks (`r != nil`, `nil != r`, negated).
+  let (e, nl) = (leaf(r), leaf("nil"))
+  if nn: g.pick([cmp("!=", e, nl), cmp("!=", nl, e), negate(cmp("==", e, nl))])
+  else: g.pick([cmp("==", e, nl), cmp("==", nl, e), negate(cmp("!=", e, nl))])
+
+proc nonNilChk(g: var Gen): Node =
+  ## A dereference or not-nil call on a `nil Link`: tests nilability proofs across moves, copies, joins and barriers.
+  let r = if g.nonNil.len > 0 and g.chance(0.75): g.pick(g.nonNil.last(3)) else: g.pick(g.refs)
+  let q = g.roll
+  if q < 0.35: g.newCheck("nonnil", @[], "result = " & r & ".val", r)
+  elif q < 0.60: g.newCheck("nonnil", @[], g.pick(g.writable & @["result"]) & " = " & r & ".val", r)
+  elif q < 0.82: g.newCheck("nonnil", @[], "result = takesNN(" & r & ")", r)
+  elif r in g.writableRefs: g.newCheck("nonnil", @[], r & " = " & r & ".next", r)
+  else: g.newCheck("nonnil", @[], "result = takesNN(" & r & ")", r)
+
+proc refMut(g: var Gen): Node =
+  ## Writes a `nil Link`: copy, `move` (must invalidate source), `nil`, `clearRef`, or fresh allocation.
+  let wr = g.writableRefs
+  if wr.len == 0: return simple("result = $1", g.intExpr(1))
+  var dst = g.pick(wr)
+  if g.nonNil.len > 0 and g.chance(0.5):
+    let cand = among(g.nonNil.last(3), wr)
+    if cand.len > 0: dst = g.pick(cand)
+  let others = without(g.refs, [dst])
+  let src = g.pick(others)
+  let q = g.roll
+  if q < 0.28 and src in wr: simple(dst & " = move(" & src & ")")
+  elif q < 0.54: simple(dst & " = " & src)
+  elif q < 0.72: simple(dst & " = nil")
+  elif q < 0.86: simple("clearRef(" & dst & ")")
+  elif g.nogrow == 0: simple(dst & " = Link(val: $1, next: " & src & ")", g.intExpr(1))
+  else: simple(dst & " = nil")
+
 proc claim(g: var Gen): Expr =
   ## A mutated guard in scope, a fact about a guarded index, an identity or a random condition.
   let q = g.roll
   if g.conds.len > 0 and q < 0.5: return g.mutate(g.pick(g.conds.last(4)))
+  if g.nonNil.len > 0 and q < 0.58: return g.nilCmp(g.pick(g.nonNil.last(3)), g.chance(0.75))
   if g.guarded.len > 0 and q < 0.75:
     let (v, c) = g.pick(g.guarded.last(3))
     let hi = loHi(c)[1]
@@ -594,7 +681,7 @@ proc barrier(g: var Gen): Node =
   let owned = without(["x", "y", "z", "i", "j"], g.frozen)
   var o = @["setGv($1)", "bumpGv()", "setTv($1)", "touchGo()", "clearGs()", "pokeP($1)", "poke(gb, $1)",
             "gfn($1)", "setCx($1)", "fn($1)", "q.f = $1", "n = $1", "gv = $1", "go.f = $1", "fadd(gs, $1)",
-            "touchGo()", "setGv(1000000000)", "pokeP(-5)"]
+            "touchGo()", "setGv(1000000000)", "pokeP(-5)", "setGn(nil)", "clearRc()", "rfn()"]
   for i in countdown(o.high, 0):
     if (g.nogrow > 0 and "fadd" in o[i]) or
         (g.frozen.len > 0 and "pokeP" in o[i]):   # a clean loop's counter may be the stashed address
@@ -617,6 +704,7 @@ proc mutation(g: var Gen): Node =
   let w = g.writable
   let q = g.roll
   if g.tryDepth > 0 and g.chance(0.35): return simple("risky($1)", g.intExpr(1))
+  if g.chance(0.14): return g.refMut
   if g.chance(0.35): return g.barrier
   if w.len == 0: return simple("result = $1", g.intExpr(1))
   var target = g.pick(w)
@@ -659,20 +747,24 @@ proc mutation(g: var Gen): Node =
 proc stmt(g: var Gen; depth: int): seq[Node]
 proc stmts(g: var Gen; depth, n: int): seq[Node] =
   ## `n` statements; facts and names introduced here go out of scope at the end.
-  let sv = (g.conds.len, g.guarded.len, g.lets.len, g.ptrs.len)
+  let sv = (g.conds.len, g.guarded.len, g.nonNil.len, g.lets.len, g.ptrs.len)
   for _ in 0 ..< n: result.add g.stmt(depth)
   g.conds.setLen sv[0]
   g.guarded.setLen sv[1]
-  g.lets.setLen sv[2]
-  g.ptrs.setLen sv[3]
-proc body(g: var Gen; depth: int; facts: seq[Expr] = @[]; bound: seq[(string, string)] = @[]): seq[Node] =
-  ## A nested block; `facts` and the `bound` (lvalue, container) pairs hold only inside it.
-  let (a, b) = (g.conds.len, g.guarded.len)
+  g.nonNil.setLen sv[2]
+  g.lets.setLen sv[3]
+  g.ptrs.setLen sv[4]
+proc body(g: var Gen; depth: int; facts: seq[Expr] = @[]; bound: seq[(string, string)] = @[];
+          nn: seq[string] = @[]): seq[Node] =
+  ## A nested block; `facts`, `bound` and `nn` (non-nil refs) hold only inside it.
+  let (a, b, c) = (g.conds.len, g.guarded.len, g.nonNil.len)
   g.conds.add facts
   g.guarded.add bound
+  g.nonNil.add nn
   result = g.stmts(depth - 1, g.rng.rand(1..4))
   g.conds.setLen a
   g.guarded.setLen b
+  g.nonNil.setLen c
 
 proc stmt(g: var Gen; depth: int): seq[Node] =
   ## One statement (a loop comes with its init); at `depth` 0 only leaves.
@@ -680,8 +772,9 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
   if depth <= 0 and q >= 62: q = g.roll(62)
   let noBreak = not g.isA and g.loops.len > 0 and g.loops[^1] == "for"   # for+break is finding 01
   # ---- leaves
-  if q < 16: return @[g.indexing]
-  if q < 28: return @[g.newCheck("assert", @[g.claim])]
+  if q < 14: return @[g.indexing]
+  if q < 19: return @[g.nonNilChk]
+  if q < 29: return @[g.newCheck("assert", @[g.claim])]
   if q < 31:
     if g.chance(0.6): return @[g.newCheck("pos", @[g.intExpr(1)], g.pick(g.writable & @["result"]) & " = needsPos($1)")]
     return @[g.newCheck("between", @[g.intExpr(1), g.intExpr(0), g.intExpr(0)], "result = needsRange($1, $2, $3)")]
@@ -705,14 +798,14 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
   if q < 52: return @[g.mutation]
   if q < 56:
     let nm = g.fresh("l")
-    result = @[simple("let " & nm & " = $1", g.intExpr(2))]
+    result = @[simple("let " & nm & " {.used.} = $1", g.intExpr(2))]
     g.lets.add nm
     return
   if q < 58 and g.isA:
     let nm = g.fresh("p")
     let t = g.pick(g.lvals)
     g.ptrs.add (nm, t)
-    return @[simple("let " & nm & " = addr " & t)]
+    return @[simple("let " & nm & " {.used.} = addr " & t)]
   if q < 60:
     if g.loops.len > 0 and g.frozen.len == 0 and g.chance(0.7):
       return @[simple(if noBreak: "continue" else: g.pick(["break", "continue"]))]
@@ -720,7 +813,13 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
     return @[Node(kind: nIf, exprs: @[g.cond(1)], kids: @[simple("return")])]
   if q < 62: return @[simple("result = $1", g.intExpr(2))]
   # ---- compound
-  if q < 74:   # guarded use
+  if q < 74:   # guarded use (bounds guard or nil guard)
+    if g.chance(0.22):
+      let r = g.pick(g.refs)
+      let gd = g.nilCmp(r, true)
+      let kids = g.body(depth, @[gd], nn = @[r])
+      let e = g.chance(0.35)
+      return @[Node(kind: nIf, exprs: @[gd], kids: kids, hasElse: e, els: if e: g.body(depth, @[g.nilCmp(r, false)]) else: @[])]
     let v = g.pick(g.lvals & g.lets)
     let c = g.pick(g.conts)
     let gd = g.guard(v, c)
@@ -732,7 +831,14 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
     let kids = g.body(depth, @[c])
     let e = g.chance(0.4)
     return @[Node(kind: nIf, exprs: @[c], kids: kids, hasElse: e, els: if e: g.body(depth, @[negate(c)]) else: @[])]
-  if q < 84:   # guard clause
+  if q < 84:   # guard clause (bounds or nil early exit)
+    let ex = g.pick(["return", "return", if g.loops.len > 0 and not noBreak: "break" else: "return"])
+    if g.chance(0.22):
+      let r = g.pick(g.refs)
+      let neg = g.nilCmp(r, false)
+      g.conds.add g.nilCmp(r, true)
+      g.nonNil.add r
+      return @[Node(kind: nIf, exprs: @[neg], kids: @[simple(ex)])]
     let v = g.pick(g.lvals & g.lets)
     let c = g.pick(g.conts)
     let (lo, hi) = loHi(c)
@@ -740,7 +846,6 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
     let neg = g.pick([disj(cmp("<", e, lo), cmp(">=", e, hi)), cmp(">=", e, hi), cmp("<", e, lo), negate(g.guard(v, c))])
     g.conds.add(if neg.kind == eNot: neg.args[0] else: negate(neg))
     g.guarded.add (v, c)
-    let ex = g.pick(["return", "return", if g.loops.len > 0 and not noBreak: "break" else: "return"])
     return @[Node(kind: nIf, exprs: @[neg], kids: @[simple(ex)])]
   if q < 91:   # counting while loop; a clean one writes neither its counter nor grows a seq
     let w = among(g.writable, ["i", "j", "x", "y", "z"])
@@ -766,18 +871,24 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
       test = conj(test, Expr(kind: eChk, id: g.newId, str: c, rhs: g.pick(["!=", "==", ">", "<"]) & " " & $g.pick([0, 3, 5]),
                      args: @[e]))
     elif g.chance(0.15): test = conj(test, g.compare)
+    # Inductive loop invariant: tests entry, back-edges (`continue`/end), and post-loop facts (incl. `break`).
+    let hasInv = g.chance(0.35)
+    let inv = if hasInv: g.claim else: nil
+    let invId = if hasInv: g.newId else: -1
     g.loops.add "while"
     if clean:
       g.frozen.add v
       inc g.nogrow
-    var kids = g.body(depth, @[test], @[(v, c)])
+    var kids = g.body(depth, (if hasInv: @[test, inv] else: @[test]), @[(v, c)])
     if clean:
       discard g.frozen.pop
       dec g.nogrow
     discard g.loops.pop
     if clean or g.chance(0.9): kids.add step
-    return @[init, Node(kind: nWhile, exprs: @[test], kids: kids, fuel: if clean: "" else: g.pick(["break", "break", "return"]))]
-  if q < 97:   # for loop
+    if hasInv: g.conds.add inv
+    return @[init, Node(kind: nWhile, exprs: @[test], kids: kids, inv: inv, invId: invId,
+                        fuel: if clean: "" else: g.pick(["break", "break", "return"]))]
+  if q < 96:   # for loop
     let kv = g.fresh("k")
     let c = g.pick(g.conts)
     let (lo, hi) = loHi(c)
@@ -793,29 +904,44 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
     else:
       fmt = "for " & kv & " in countdown($1, $2):"
       ex = @[g.pick([bin("-", hi, num(1)), g.small]), g.pick([lo, num(0), num(1)])]
+    # Generate invariant before `kv` is in scope: `kv` is not bound yet at the loop head.
+    let hasInv = g.chance(0.35)
+    let inv = if hasInv: g.claim else: nil
+    let invId = if hasInv: g.newId else: -1
     g.lets.add kv
     g.loops.add "for"
     # a seq grown in a loop over its own length, under a fueled `while`, grows geometrically:
     # the oracle then times out or runs out of memory (odd:oracle-timeout / odd:oracle-fail)
     inc g.nogrow
-    let kids = g.body(depth, @[], @[(kv, c)])
+    let kids = g.body(depth, (if hasInv: @[inv] else: @[]), @[(kv, c)])
     dec g.nogrow
     discard g.loops.pop
     g.lets.delete(g.lets.find(kv))
-    return @[Node(kind: nFor, fmt: fmt, exprs: ex, kids: kids)]
-  if q < 98.5:   # try/except around risky(); flavour C: the try body writes nothing (finding 08)
-    inc g.tryDepth
+    if hasInv: g.conds.add inv
+    return @[Node(kind: nFor, fmt: fmt, exprs: ex, kids: kids, inv: inv, invId: invId)]
+  if q < 98.5:   # try/except/finally: tests exit joins into `finally` and forgetting `finally` writes on exit
+    let hasElse = g.chance(0.60)
+    let hasFin = not hasElse or g.chance(0.65)
+    if hasElse: inc g.tryDepth
     let n0 = g.frozen.len
-    if not g.isA:
+    if hasElse and not g.isA:   # flavour C: try/except body writes nothing (finding 08)
       g.frozen.add g.lvals
+      g.frozen.add g.refs
       inc g.nogrow
     var kids = g.body(depth)
-    if not g.isA:
+    if hasElse and not g.isA:
       g.frozen.setLen n0
       dec g.nogrow
-    dec g.tryDepth
-    kids.insert(simple("risky($1)", g.intExpr(1)), g.rng.rand(kids.len))
-    return @[Node(kind: nTry, kids: kids, hasElse: true, els: g.body(depth))]
+    if hasElse:
+      dec g.tryDepth
+      kids.insert(simple("risky($1)", g.intExpr(1)), g.rng.rand(kids.len))
+    if hasFin and g.chance(0.45):   # bias an early exit through `finally` (return / break / continue)
+      let ex = if g.loops.len > 0 and g.frozen.len == 0 and not noBreak: g.pick(["return", "break", "continue"])
+               else: "return"
+      kids.add Node(kind: nIf, exprs: @[g.cond(1)], kids: @[simple(ex)])
+    let els = if hasElse: g.body(depth) else: @[]
+    let fin = if hasFin: g.body(depth) else: @[]
+    return @[Node(kind: nTry, kids: kids, hasElse: hasElse, els: els, hasFin: hasFin, fin: fin)]
   # case with ranges
   let v = g.pick(g.lvals)
   let e = leaf(v)
@@ -840,10 +966,11 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
 proc genProc(seed, idx: int; flavour: char; ids: var int): Node =
   ## Proc `p<idx>`; `ids` is the module's next claim id.
   var g = Gen(rng: initRand(seed), isA: flavour == 'A', ids: ids, lvals: @["x", "y", "z", "i", "j", "o.f", "o.g"],
-              seqs: @["s", "t", "o.items"], growable: @["t", "o.items"],
+              refs: @["ra", "rb"], seqs: @["s", "t", "o.items"], growable: @["t", "o.items"],
               conts: @["ar", "ar", "la", "o.arr", "s", "s", "t", "t", "o.items", "st"])
   if g.isA:
     g.lvals.add Shared
+    g.refs.add ["rc", "rn"]
     for x in [addr g.seqs, addr g.growable, addr g.conts]: x[].add ["gs", "q.items"]
   result = Node(kind: nProc, id: idx, flavour: flavour, ensId: -1, kids: g.stmts(3, g.rng.rand(3..7)))
   if g.chance(0.3):
@@ -1066,7 +1193,7 @@ proc errors(o, name: string): seq[Err] =
     result.add ((if here: parseInt(ln) else: 0), m)
 
 proc fromProver(m: string): bool =
-  for w in ["cannot prove", "violated", "value out of range", "unexpectedly"]:
+  for w in ["cannot prove", "violated", "value out of range", "unexpectedly", "expected non-nil", "cannot analyze"]:
     if w in m: return true
 proc crashy(o: string): bool =
   ## The compiler failed internally, not with an ordinary error.
@@ -1140,6 +1267,10 @@ proc settle(ps: var seq[Node]; nclaims: int; rejected: var Table[int, (int, stri
       elif n.kind == nChk and n.check != "assume":
         discard rejected.hasKeyOrPut(n.id, (rnd, e.msg))
         if subst(p, n): progress = true
+      elif n.kind in {nWhile, nFor} and n.inv != nil and "invariant" in e.msg:
+        discard rejected.hasKeyOrPut(n.invId, (rnd, e.msg))
+        n.inv = nil
+        progress = true
       elif n.kind in {nIf, nWhile} and condIds(n.exprs[0]).len > 0:   # keep the statement, lose the guard's index
         for c in condIds(n.exprs[0]): discard rejected.hasKeyOrPut(c, (rnd, e.msg))
         n.exprs[0] = unchecked(n.exprs[0])
@@ -1165,9 +1296,9 @@ proc classify(p: Node; cid, nclaims: int): string =
     if l.node != nil and hasClaim(l.node, cid): texts.add l.text
   let claim = if p.ensId == cid: "result" else: texts.join(" ")
   var tags: seq[string]
-  for v in ["gv", "tv", "go", "gs", "n", "q", "cx", "o", "t"]:
+  for v in ["gv", "tv", "go", "gs", "n", "q", "cx", "o", "t", "rc", "rn", "ra", "rb"]:
     if hasWord(claim, v): tags.add "claim-" & v
-  var inFor, forBreak, negShr, hasAbs, address, stash, isTry: bool
+  var inFor, forBreak, negShr, hasAbs, address, stash, isTry, isFin, hasInv, hasMove: bool
   for raw in src.substr(src.find("proc p" & $p.id & "(")).splitLines:
     let l = raw.strip
     if l.startsWith("for "): inFor = true
@@ -1177,8 +1308,11 @@ proc classify(p: Node; cid, nclaims: int): string =
     if (l.startsWith("let p") and " = addr " in l) or "viaPtr(addr" in l: address = true
     if "stash(" in l: stash = true
     if l == "try:": isTry = true
+    if l == "finally:": isFin = true
+    if l.startsWith("{.invariant:"): hasInv = true
+    if "move(" in l: hasMove = true
   for (on, tag) in [(forBreak, "forbreak"), (negShr, "negshr"), (hasAbs, "abs"), (address, "addr"), (stash, "stash"),
-                    (isTry, "try")]:
+                    (isTry, "try"), (isFin, "finally"), (hasInv, "inv"), (hasMove, "move")]:
     if on: tags.add tag
   if tags.len == 0: "none" else: tags.join("+")
 
@@ -1196,7 +1330,7 @@ proc persists(kind: string; cid, nclaims: int): proc (p: Node): bool =
         if not fromProver(e.msg): return false
         if p.ensId == cid: same = same or (p.ensures != nil and "postcondition violated" in e.msg)
         elif e.ln in 1 .. lines.len and lines[e.ln - 1].node != nil and hasClaim(lines[e.ln - 1].node, cid) and
-            ("violated" in e.msg or "out of range" in e.msg): same = true
+            ("violated" in e.msg or "out of range" in e.msg or "expected non-nil" in e.msg): same = true
       if not same: return false
     let r = runOracle(render(@[p], true, nclaims)[0], "mo")
     r.status == "ok" and cid in (if kind == "unsound": r.failed else: r.passed)
@@ -1230,8 +1364,15 @@ proc unwrap(q: Node; i, v: int): bool =
       n.hasElse = false
       n.els = @[]
       return true
+    if n.kind == nTry and n.hasFin and n.hasElse:
+      n.hasFin = false
+      n.fin = @[]
+      return true
     if n.kind == nWhile and n.fuel != "":
       n.fuel = ""
+      return true
+    if n.kind in {nWhile, nFor} and n.inv != nil:
+      n.inv = nil
       return true
   else:
     let ls = case n.kind
@@ -1239,7 +1380,12 @@ proc unwrap(q: Node; i, v: int): bool =
         var bs: seq[seq[Node]]
         for b in n.kids: bs.add b.kids
         bs & @[n.els]
-      of nIf, nTry: (if n.hasElse: @[n.kids, n.els] else: @[n.kids])
+      of nIf: (if n.hasElse: @[n.kids, n.els] else: @[n.kids])
+      of nTry:
+        var bs = @[n.kids]
+        if n.hasElse: bs.add n.els
+        if n.hasFin: bs.add n.fin
+        bs
       of nWhile, nFor: @[n.kids]
       else: @[]
     if v < ls.len: return subst(q, n, ls[v])
@@ -1349,12 +1495,12 @@ proc soundBatch(seed: int): int =
   for cid in rejIds.sorted:
     let (rnd, msg) = rejected[cid]
     if rnd != 0 or cid notin origOwner: continue
-    if "cannot prove" in msg:
+    if "cannot prove" in msg or "cannot analyze" in msg:
       if cid in back.reached and cid notin back.failed:
         let h = open(outDir / "incomplete.log", fmAppend)
         h.write $seed & "\t" & kinds[cid] & "\t" & msg & "\n"
         h.close
-    elif cid in back.passed and kinds[cid] != "ensures":   # an ensures is judged per `return`, the oracle sees the proc
+    elif cid in back.passed and kinds[cid] notin ["ensures", "inv"]:   # multi-site claims (per return / entry+back-edge)
       let base = report("false-violation", seed, cid, "false-violation:" & kinds[cid] & ":" & head(msg, {':'}),
                         render(@[origOwner[cid]], false, nclaims)[0], msg)
       inc result
