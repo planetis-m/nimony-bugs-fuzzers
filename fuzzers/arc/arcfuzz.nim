@@ -329,13 +329,13 @@ proc loop(d: int; head: string; pre: seq[Node] = @[]): Node =
   node(head, pre & b)
 
 proc decl(k: char): Node =
-  ## declares a new var of kind `k`
+  ## declares a new var of kind `k` (`{.used.}`: random statements or the reducer may leave it unused)
   var name, init: string
   case k
   of 'R':
     name = newName("x")
     if roll() < 0.15:
-      result = node(&"var {name} = case rt({num()}) mod 3", @[],
+      result = node(&"var {name} {{.used.}} = case rt({num()}) mod 3", @[],
                   @[("of 0: " & rExpr(1), noKids), ("of 1: " & rExpr(1), noKids), ("else: " & rExpr(1), noKids)])
     else: init = rExpr()
   of 'L': name = newName("l"); init = rExpr(canMove = roll() < 0.3)
@@ -354,9 +354,11 @@ proc decl(k: char): Node =
   else:
     name = newName("bb") & ": Base"
     init = if roll() < 0.5: &"Der(r: {rExpr()}, r2: {rExpr()})" else: &"Base(r: {rExpr()})"
-  if result == nil: result = node((if k == 'L': "let " else: "var ") & name & " = " & init)
   let colon = name.find(':')
-  declare(if colon < 0: name else: name.substr(0, colon - 1), k)
+  let vname = if colon < 0: name else: name.substr(0, colon - 1)
+  let dname = if colon < 0: name & " {.used.}" else: vname & " {.used.}" & name.substr(colon)
+  if result == nil: result = node((if k == 'L': "let " else: "var ") & dname & " = " & init)
+  declare(vname, k)
 
 proc setR(e: string; prob: float): Node =
   ## `t = e` for a visible, unmoved R (with chance `prob`); else `var x = e`
@@ -366,7 +368,7 @@ proc setR(e: string; prob: float): Node =
     if t notin moved: return node(t & " = " & e)
   let name = newName("x")
   declare(name, 'R')
-  node(&"var {name} = {e}")
+  node(&"var {name} {{.used.}} = {e}")
 
 proc assignOther(vs: seq[Var]; v: string): Node =
   ## `v = o` for another var of the same kind
@@ -446,7 +448,7 @@ proc stmt(d: int): Node =
       if roll() < 0.5 and d < 3:
         scopes.add @[]
         let xn = newName("x")   # `it` is a borrowed R; copy it out
-        result.kids.add node(&"var {xn} = {it}")
+        result.kids.add node(&"var {xn} {{.used.}} = {it}")
         declare(xn, 'R')
         result.kids.add body(d, randInt(0, 2), false)
         discard scopes.pop
@@ -494,7 +496,7 @@ proc stmt(d: int): Node =
       let b = newName("x")
       declare(a, 'R')
       declare(b, 'R')
-      return node(&"var ({a}, {b}) = ({p}.a, {p}.b)")
+      return node(&"var ({a} {{.used.}}, {b} {{.used.}}) = ({p}.a, {p}.b)")
     echoed(&"get(firstOf({p}))")
   of "arrop":
     let aa = live('A')
@@ -515,7 +517,7 @@ proc stmt(d: int): Node =
       let xn = newName("x")
       let k = newName("k")
       declare(xn, 'R')
-      return node(&"var ({xn}, {k}) = {t}")
+      return node(&"var ({xn} {{.used.}}, {k} {{.used.}}) = {t}")
     if x < 0.8: return echoed(&"get({t}[0]) + {t}[1]")
     node(&"{t} = ({rExpr()}, {t}[1] + 1)")
   of "nodeop":
@@ -528,7 +530,7 @@ proc stmt(d: int): Node =
     if x < 0.8: return assignOther(ns, n)
     if x < 0.9:
       let b = newName("b")   # a cycle through a closure env (ORC only)
-      return node("when defined(gcOrc):", @[node(&"var {b} = Box(r: {rPure()})"),
+      return node("when defined(gcOrc):", @[node(&"var {b} {{.used.}} = Box(r: {rPure()})"),
         node(&"{b}.cb = proc (): int {{.closure.}} = get({b}.r) + get({n}.r) + (if {b}.cb != nil: 1 else: 0)"),
         node(&"discard {b}.cb()")])
     node(&"{n} = Node(r: {rExpr()}, next: nil)")
@@ -540,15 +542,15 @@ proc stmt(d: int): Node =
     let c = newName("c")
     inc closureDepth
     let n = if x < 0.5:
-        node("block:", @[node(&"let {c} = proc (): int {{.closure.}} = get({rPure(1)}) + get({rPure(1)})"), echoed(c & "()")])
+        node("block:", @[node(&"let {c} {{.used.}} = proc (): int {{.closure.}} = get({rPure(1)}) + get({rPure(1)})"), echoed(c & "()")])
       elif x < 0.75:
         let v = pick('R')
-        if v == "": echoed("0") else: node("block:", @[node(&"let {c} = proc () {{.closure.}} = {v} = {rPure(1)}"),
+        if v == "": echoed("0") else: node("block:", @[node(&"let {c} {{.used.}} = proc () {{.closure.}} = {v} = {rPure(1)}"),
                                                  node(c & "()"), echoed(&"get({v})")])
       else:
         let z = newName("x")
-        node("block:", @[node(&"var {z} = {rPure(1)}"),
-          node(&"let {c} = proc (k: int): R {{.closure.}} = comb({z}, mk(k))"), echoed(&"get({c}({num()}))")])
+        node("block:", @[node(&"var {z} {{.used.}} = {rPure(1)}"),
+          node(&"let {c} {{.used.}} = proc (k: int): R {{.closure.}} = comb({z}, mk(k))"), echoed(&"get({c}({num()}))")])
     dec closureDepth
     n
   of "destroyReset":
@@ -614,7 +616,7 @@ proc stmt(d: int): Node =
     node(&"case rt({num()}) mod 3", @[], @[("of 0:", b[0]), ("of 1:", b[1]), ("else:", b[2])])
   of "while":
     let i = newName("w")
-    node("block:", @[node(&"var {i} = 0"), loop(d, &"while {i} < rt({num()}) mod 4:", @[node(&"inc {i}")])])
+    node("block:", @[node(&"var {i} {{.used.}} = 0"), loop(d, &"while {i} < rt({num()}) mod 4:", @[node(&"inc {i}")])])
   of "for":
     let j = newName("j")
     loop(d, &"for {j} in 0..<{randInt(1, 3)}:")

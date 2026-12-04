@@ -402,14 +402,16 @@ proc render(p: Node): string =
                 "  O = object", "    a: int = 5", "    b: string = \"xy\"", "    c: int", "    p: P", ""]
   let raises = if refExc: "{.raises: E1.}" else: "{.raises.}"
   for x in p.body:
+    # `{.used.}`: random bodies or reducer deletions may leave these locals unreferenced
     if x.name[0] == 'f':
       lines.add &"proc {x.name}(x: int): int {raises} ="
-      lines.add "  var h = x"
+      lines.add "  var h {.used.} = x"
       renderBody(Node(kind: xBr, body: x.body), 2, lines)
       lines.add "  return " & renderExpr(x.exprs[0])
     else:
       lines.add &"proc {x.name}() {raises} ="
-      lines.add ["  var v0 = 1", "  var v1 = 2", "  var s0 = " & quote(x.text), "  var s1 = " & quote(x.tag)]
+      lines.add ["  var v0 {.used.} = 1", "  var v1 {.used.} = 2",
+                 "  var s0 {.used.} = " & quote(x.text), "  var s1 {.used.} = " & quote(x.tag)]
       renderBody(x, 2, lines)
     lines.add ""
   for x in p.body:

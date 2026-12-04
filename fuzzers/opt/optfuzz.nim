@@ -350,7 +350,7 @@ proc stmt(g: var Gen): Node =
     let c = "wc" & $g.uniq
     let body = @[Node(line: "inc " & c)] & g.stmts(1 + g.r.rand(3))
     result = Node(line: "block:", kids: @[
-      Node(line: "var " & c & " = 0"),
+      Node(line: "var " & c & " {.used.} = 0"),  # `{.used.}`: reducer may delete the while
       Node(line: "while " & c & " < " & $(1 + g.r.rand(5)) & ":", kids: body)])
     dec g.loopDepth
     dec g.depth
@@ -492,7 +492,8 @@ proc genEffect(g: var Gen; i: int; kind: HelperKind): Helper =
   g.lvals.add ("l0", tU64)
   let body = g.stmts(2 + g.r.rand(5))
   # assumeSync: the body writes globals, which nimony otherwise rejects
-  var s = head & "\n  {.cast(assumeSync).}:\n    var l0 = " & l0init & "\n"
+  # `{.used.}`: random statements may never reference `l0`
+  var s = head & "\n  {.cast(assumeSync).}:\n    var l0 {.used.} = " & l0init & "\n"
   for n in body: render(n, 4, s)
   if g.hasRet: s.add "    result = " & g.expr(tU64, 2) & "\n"
   result.decl = s.strip(leading = false)
@@ -510,22 +511,23 @@ proc genProc(g: var Gen; i: int): (seq[string], seq[Node], seq[string], string) 
   var head: seq[string] = @[]
   let locals = [tU64, tU64, tU32, tU8, tI32, tI64, tF64, tF64, tF32, tBool, tInt, tInt]
   var printed: seq[string] = @[]
+  # `{.used.}` on locals: `pv` is not printed, and the reducer may drop uses/prints
   for j, t in locals:
     let name = if t == tInt: "i" & $(j - 10) else: "a" & $j
     let init = g.expr(t, 2)
-    head.add "  var " & name & ": " & tyName(t) & " = " & init
+    head.add "  var " & name & " {.used.}: " & tyName(t) & " = " & init
     g.vars.add (name, t)
     g.lvals.add (name, t)
     printed.add bitsOf(t, name)
   g.vars.add [("g0", tU64), ("g1", tU32)]
-  head.add "  var v = V(x: " & g.expr(tF64, 1) & ", y: " & g.expr(tF64, 1) & ", n: " & g.expr(tU32, 1) & ")"
-  head.add "  var w = V(x: " & g.expr(tF64, 1) & ", y: p1, n: p2)"
+  head.add "  var v {.used.} = V(x: " & g.expr(tF64, 1) & ", y: " & g.expr(tF64, 1) & ", n: " & g.expr(tU32, 1) & ")"
+  head.add "  var w {.used.} = V(x: " & g.expr(tF64, 1) & ", y: p1, n: p2)"
   var elems: seq[string] = @[]
   for k in 0 ..< 8: elems.add "p0 + " & $k & "'u64"
-  head.add "  var arr: array[8, uint64] = [" & elems.join(", ") & "]"
-  head.add "  var pa: ptr uint64 = addr " & g.pick(["a0", "a1", "arr[3]", "g0"])
-  head.add "  var pb: ptr uint64 = addr " & g.pick(["a0", "arr[3]", "arr[0]", "garr[2]"])
-  head.add "  var pv: ptr V = addr " & g.pick(["v", "w", "gv"])
+  head.add "  var arr {.used.}: array[8, uint64] = [" & elems.join(", ") & "]"
+  head.add "  var pa {.used.}: ptr uint64 = addr " & g.pick(["a0", "a1", "arr[3]", "g0"])
+  head.add "  var pb {.used.}: ptr uint64 = addr " & g.pick(["a0", "arr[3]", "arr[0]", "garr[2]"])
+  head.add "  var pv {.used.}: ptr V = addr " & g.pick(["v", "w", "gv"])
   g.haveObjs = true
   let body = g.stmts(8 + g.r.rand(16))
   for f in ["v.x", "v.y", "w.x", "w.y", "gv.x", "gv.y"]: printed.add bitsOf(tF64, f)

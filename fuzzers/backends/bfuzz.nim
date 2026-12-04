@@ -546,29 +546,30 @@ proc genProc(g: var Gen; i: int): (seq[string], seq[Node], seq[string], string) 
   var head: seq[string] = @[]
   let locals = [tU64, tU64, tU32, tU8, tI32, tI64, tF64, tF64, tF32, tBool]
   var printed: seq[string] = @[]
+  # `{.used.}` on locals: `wc1`/`wc2` need a `while`, and the reducer may drop uses/prints
   for j, t in locals:
     let n = "a" & $j
     let init = g.expr(t, 2)
-    head.add "  var " & n & ": " & tyName(t) & " = " & init
+    head.add "  var " & n & " {.used.}: " & tyName(t) & " = " & init
     g.vars.add (n, t)
     printed.add bitsOf(t, n)
-  head.add "  var v = V(x: " & g.expr(tF64, 1) & ", y: " & g.expr(tF64, 1) & ", n: " & g.expr(tU32, 1) & ")"
-  head.add "  var w = V(x: " & g.expr(tF64, 1) & ", y: p1, n: p2)"
+  head.add "  var v {.used.} = V(x: " & g.expr(tF64, 1) & ", y: " & g.expr(tF64, 1) & ", n: " & g.expr(tU32, 1) & ")"
+  head.add "  var w {.used.} = V(x: " & g.expr(tF64, 1) & ", y: p1, n: p2)"
   var elems: seq[string] = @[]
   for k in 0 ..< 8: elems.add "p0 + " & $k & "'u64"
-  head.add "  var arr: array[8, uint64] = [" & elems.join(", ") & "]"
+  head.add "  var arr {.used.}: array[8, uint64] = [" & elems.join(", ") & "]"
   for (n, t) in Narrow:
-    head.add "  var " & n & ": " & tyName(t) & " = " & g.expr(t, 2)
-  head.add "  var s0 = S(a: " & g.expr(tI16, 1) & ", b: " & g.expr(tI8, 1) & ", c: " & g.expr(tF32, 1) & ")"
-  head.add "  var s1 = S(a: int16(p4), b: int8(p2), c: p3)"
-  head.add "  var b0 = B(q: [p0, p0 xor 1'u64, " & g.expr(tU64, 1) & ", 9'u64], d: p1, e: " & g.expr(tI8, 1) & ")"
-  head.add "  var b1 = b0"
-  head.add "  var mat: array[3, array[4, int32]] = [[p4, 1'i32, -2'i32, 3'i32], [" & g.expr(tI32, 1) &
+    head.add "  var " & n & " {.used.}: " & tyName(t) & " = " & g.expr(t, 2)
+  head.add "  var s0 {.used.} = S(a: " & g.expr(tI16, 1) & ", b: " & g.expr(tI8, 1) & ", c: " & g.expr(tF32, 1) & ")"
+  head.add "  var s1 {.used.} = S(a: int16(p4), b: int8(p2), c: p3)"
+  head.add "  var b0 {.used.} = B(q: [p0, p0 xor 1'u64, " & g.expr(tU64, 1) & ", 9'u64], d: p1, e: " & g.expr(tI8, 1) & ")"
+  head.add "  var b1 {.used.} = b0"
+  head.add "  var mat {.used.}: array[3, array[4, int32]] = [[p4, 1'i32, -2'i32, 3'i32], [" & g.expr(tI32, 1) &
            ", p4 * 3'i32, 0'i32, high(int32)], [low(int32), 7'i32, p4 - 1'i32, " & g.expr(tI32, 1) & "]]"
-  head.add "  var mat2 = mat"
-  head.add "  var sb = \"\""
-  head.add "  var wc1 = 0"
-  head.add "  var wc2 = 0"
+  head.add "  var mat2 {.used.} = mat"
+  head.add "  var sb {.used.} = \"\""
+  head.add "  var wc1 {.used.} = 0"
+  head.add "  var wc2 {.used.} = 0"
   for (n, t) in Narrow:   # in scope only after the declarations above
     g.vars.add (n, t)
     printed.add bitsOf(t, n)
@@ -839,7 +840,7 @@ proc reduce(p: var Program; target: Verdict; only: int; tag, be: string): string
       let eq = line.find(" = ")
       if not line.startsWith("  var ") or eq < 0: continue
       var simple = ""
-      if line.startsWith("  var v = ") or line.startsWith("  var w = "):
+      if line.startsWith("  var v {.used.} = ") or line.startsWith("  var w {.used.} = "):
         simple = line[0 ..< eq] & " = V(x: 0.0, y: 0.0, n: 0'u32)"
       elif colon > 0 and colon < eq:
         let tn = line.substr(colon + 2, eq - 1)

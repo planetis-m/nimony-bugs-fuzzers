@@ -100,7 +100,8 @@ proc emit(s: Node; ind: int; o: var seq[string]) =
   case s.kind
   of sEcho: ln "echo \"" & s.name & " \", " & emitExpr(s.args[0])
   of sEchoErr: ln "echo \"" & s.name & " \", " & s.other
-  of sDecl: ln "var " & s.name & " = " & emitExpr(s.args[0])
+  # `{.used.}` on locals and `except as`: random bodies or reducer deletions may leave them unused
+  of sDecl: ln "var " & s.name & " {.used.} = " & emitExpr(s.args[0])
   of sAsgn: ln s.name & " = " & emitExpr(s.args[0])
   of sCall:
     let callee = [s.other, s.other & "[" & $s.aux & "]", s.other & ".f"][s.num]
@@ -133,13 +134,13 @@ proc emit(s: Node; ind: int; o: var seq[string]) =
   of sDefer: ln "defer:"; sub 0
   of sTry:
     ln "try:"; sub 0
-    if s.name != "": ln "except ErrorCode as " & s.name & ":"; sub 1
+    if s.name != "": ln "except ErrorCode as " & s.name & " {.used.}:"; sub 1
     if s.num == 1: ln "finally:"; sub 2
-  of sClo: emitSrc("var " & s.name & ": CT = ", s.src, ind, o)
+  of sClo: emitSrc("var " & s.name & " {.used.}: CT = ", s.src, ind, o)
   of sCloSet: emitSrc(s.name & " = ", s.src, ind, o)
-  of sSeq: ln "var " & s.name & ": seq[CT] = @[]"
+  of sSeq: ln "var " & s.name & " {.used.}: seq[CT] = @[]"
   of sSeqAdd: emitSrc(s.name & ".add ", s.src, ind, o)
-  of sBox: emitSrc("var " & s.name & " = Box(f: ", s.src, ind, o); o[^1].add ")"
+  of sBox: emitSrc("var " & s.name & " {.used.} = Box(f: ", s.src, ind, o); o[^1].add ")"
   of sBoxSet: emitSrc(s.name & ".f = ", s.src, ind, o)
   of sIter:
     var ps: seq[string]
