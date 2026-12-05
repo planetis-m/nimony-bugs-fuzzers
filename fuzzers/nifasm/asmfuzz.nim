@@ -481,11 +481,11 @@ proc normRip(s: string): string =
   result = s
   let h = result.find(" # ")
   if h >= 0: result.setLen h
-  if result.startsWith("rex "): result = result[4 .. ^1]
+  if result.startsWith("rex "): result = result.substr(4)
   let p = result.find("[rip")
   if p >= 0:
     let q = result.find(']', p)
-    if q > p: result = result[0 ..< p] & "[rip+SYM]" & result[q + 1 .. ^1]
+    if q > p: result = result.substr(0, p - 1) & "[rip+SYM]" & result.substr(q + 1)
 
 proc eval(cs: seq[Case]): seq[Outcome] =
   ## runs both assemblers on the batch, objdump only where the bytes differ
