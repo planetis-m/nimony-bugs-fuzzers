@@ -6,7 +6,7 @@ For parallelism, run several processes with different `--seed` ranges and separa
 
 | dir | file | phase under test | oracle |
 |---|---|---|---|
-| `backends/` | `bfuzz.nim` | C / LLVM / native / JS / wasm backends | backends agree (C is the reference) |
+| `backends/` | `bfuzz.nim` | C / LLVM / native / JS / wasm backends; constant folding | backends agree (C is the reference); folded constants equal run time |
 | `opt/` | `optfuzz.nim` | shoggoth optimizer | same backend with and without `--opt:speed` |
 | `arc/` | `arcfuzz.nim` | hexer ARC/ORC (duplifier, destroyer, lifter, mover) | hook-counting model + valgrind |
 | `closures/` | `clofuzz.nim` | closures, iterators, lambda lifting | reference interpreter |
