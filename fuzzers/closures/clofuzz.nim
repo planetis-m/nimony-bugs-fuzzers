@@ -19,7 +19,8 @@
 ##   loop body runs at each `yield` (a callback), and leaving the loop (break,
 ##   return, raise) unwinds through the iterator as an `Escape`, which runs its
 ##   pending finally/defer but is never caught by its `except`; a loop over an
-##   inline iterator that yields inside `try/except` never raises;
+##   inline iterator that yields inside `try/except` never raises; an inline
+##   iterator's parameter is the caller's variable when the argument is one;
 ## * closure iterators never yield inside a defer/finally scope; `echo` args
 ##   never contain calls.
 ##
@@ -331,7 +332,12 @@ proc run(s: Node; sc: Scope; y: OnYield) =
       env = v.env
     if d.params.len != s.args.len: invalid "arity"
     let isc = Scope(up: env)
-    for j, p in d.params: isc.decl(p, intVal(eval(s.args[j], sc)))
+    # An inline iterator's parameter stands for the caller's location when the
+    # argument is one (nim-lang/nimony#3434): the loop body's writes to that
+    # variable are seen by the iterator. A closure iterator gets a copy.
+    for j, p in d.params:
+      if not d.clo and s.args[j].kind == eVar: isc.vars.add (p, lookup(sc, s.args[j].name))
+      else: isc.decl(p, intVal(eval(s.args[j], sc)))
     # The iterator runs with the loop body as its yield callback. Anything that
     # leaves the body is wrapped in an `Escape` so that unwinding runs the
     # iterator's finally/defer but not its except; this loop unwraps it.
