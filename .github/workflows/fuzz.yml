@@ -101,13 +101,16 @@ jobs:
       - name: Build the nimony toolchain
         if: steps.toolchain.outputs.cache-hit != 'true'
         working-directory: nimony
-        # `build all` skips arkham + nifasm while ../nativenif is missing;
-        # asking for arkham by name clones it at the pin first. jorogumo (the
-        # JS and wasm backends) is not part of `all`.
+        # arkham and nifasm live in nimony's own src/ since nativenif was merged
+        # (nim-lang/nimony#3543), and `build all` builds them on a 64-bit host.
+        # jorogumo (the JS and wasm backends) is not part of `all`. The check
+        # stops here, not 45 minutes later in a fuzz job, if a tool is missing.
         run: |
-          nim c -r src/hastur/hastur --release build arkham
-          bin/hastur --release build all
+          nim c -r src/hastur/hastur --release build all
           bin/hastur --release build jorogumo
+          for t in nimony nimsem shoggoth lengc nifmake arkham nifasm jorogumo; do
+            [ -e bin/$t ] || [ -e bin/$t.exe ] || { echo "::error::bin/$t was not built"; exit 1; }
+          done
 
   fuzz:
     needs: [head, build]
