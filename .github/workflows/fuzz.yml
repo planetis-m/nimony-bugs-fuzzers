@@ -5,7 +5,8 @@ name: fuzz
 # seeds. bfuzz also runs on linux/arm64, macOS/arm64 and windows/amd64: one
 # job per native code generator. Each job uploads its findings and lists in its
 # summary every finding line that matches nothing in known.txt. Toolchain setup
-# follows planetis-m/test_nimony_native.
+# follows planetis-m/test_nimony_native. macOS has its own build and fuzz jobs
+# (the same steps): its runner often never comes, and nothing else waits for it.
 
 on:
   schedule:
@@ -49,13 +50,12 @@ jobs:
         include:
           - { os: linux,   arch: amd64, runner: ubuntu-latest }
           - { os: linux,   arch: arm64, runner: ubuntu-26.04-arm }
-          - { os: macos,   arch: arm64, runner: macos-latest }
           - { os: windows, arch: amd64, runner: windows-latest }
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
-    env:
+    env: &build-env
       COMMIT: ${{ needs.head.outputs.commit }}
-    steps:
+    steps: &build-steps
       - run: git config --global core.autocrlf false
 
       - name: Clone nimony
@@ -112,6 +112,17 @@ jobs:
             [ -e bin/$t ] || [ -e bin/$t.exe ] || { echo "::error::bin/$t was not built"; exit 1; }
           done
 
+  build-macos:
+    needs: head
+    strategy:
+      matrix:
+        include:
+          - { os: macos, arch: arm64, runner: macos-latest }
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    env: *build-env
+    steps: *build-steps
+
   fuzz:
     needs: [head, build]
     runs-on: ${{ matrix.runner }}
@@ -140,12 +151,11 @@ jobs:
               pre: 'prlimit --as=4294967296' }
           # The other native code generators, C as the oracle.
           - { name: backends-linux-arm64,   src: backends/bfuzz, os: linux,   arch: arm64, runner: ubuntu-26.04-arm, args: '--nimony:$N' }
-          - { name: backends-macos-arm64,   src: backends/bfuzz, os: macos,   arch: arm64, runner: macos-latest,     args: '--nimony:$N --backends:c,n' }
           - { name: backends-windows-amd64, src: backends/bfuzz, os: windows, arch: amd64, runner: windows-latest,   args: '--nimony:$N --backends:c,n' }
-    env:
+    env: &fuzz-env
       MIN: ${{ inputs.minutes || '45' }}
       COMMIT: ${{ needs.head.outputs.commit }}
-    steps:
+    steps: &fuzz-steps
       - run: git config --global core.autocrlf false
 
       - uses: actions/checkout@v7
@@ -223,3 +233,14 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 14
           if-no-files-found: ignore
+
+  fuzz-macos:
+    needs: [head, build-macos]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 120
+    strategy:
+      matrix:
+        include:
+          - { name: backends-macos-arm64, src: backends/bfuzz, os: macos, arch: arm64, runner: macos-latest, args: '--nimony:$N --backends:c,n' }
+    env: *fuzz-env
+    steps: *fuzz-steps
