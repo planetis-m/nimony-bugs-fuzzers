@@ -12,9 +12,14 @@ Design (details in the doc comment at the top of `provfuzz.nim`):
   `var`/`ptr`/shared-state writes and claims (`{.assert.}`, indexes, `.requires`, ranges, `.ensures`).
   seed mod 3: 0 = flavour A (shared state and known-bug constructs on), 1 = flavour C (owned state only),
   2 = `func`-rule module (40 routines, legality from the doc rule, judged by `nimony check`).
+  Claims stay in the shapes a deliberately simple prover reasons about: comparisons of variables, constants,
+  lengths and ±1 offsets, the facts a guard gives, nil tests. Rearranged forms and algebraic identities
+  (`hi - 1 - i >= 0`, `min(e, 7) <= 7`) are not generated: the prover does not prove them by design
+  (planetis-m/nimony-bugs-llms#705, not planned), so they only cost settle rounds.
 * Oracle: settle under staticContracts (delete every rejected claim until it compiles), then run the proved
-  claims as run-time tests on ~4000 inputs: proved-but-fails = unsound. Also false-violation, incomplete
-  (`incomplete.log`), crash.
+  claims as run-time tests on ~4000 inputs: proved-but-fails = unsound. Also false-violation and crash
+  (signed by the compiler's own message). `incomplete.log` lists true claims the prover rejected; it is not
+  a finding class: a rejected true claim is a bug only if the prover is meant to prove its shape.
 * Classifier: signature = flavour, claim kind, shared variables named, known-bug constructs present.
 * Reducer: delta debugging over the statement tree and sub-expressions; writes `*.reduced.nim`.
 

@@ -10,7 +10,9 @@
 ## `{.assert.}`, `{.assume.}`, `try`/`except`/`finally`, and shared state
 ## (globals, a threadvar, `var` params that the driver aliases, captured locals,
 ## a stashed address) with barriers that really write it. Claims come from the
-## then mutated, so true and false claims mix. Flavour A (seed mod 3 == 0)
+## guards in scope and the facts they give, in the plain shapes a deliberately
+## simple prover handles (no algebraic identities: llms#705), then mutated, so
+## true and false claims mix. Flavour A (seed mod 3 == 0)
 ## names shared state in claims and keeps the constructs of known bugs
 ## (for+break, negative `shr`, `abs`, `addr`); flavour C (seed mod 3 == 1)
 ## claims only owned locals and leaves those out: an unsound C finding is new.
@@ -44,7 +46,7 @@
 ## programs, finding, signature) go to `--out` (default `out/` next to the
 ## binary); compiles happen in `--work`/w<seed> (default `work/`).
 
-import std / [os, osproc, strutils, random, times, parseopt, tables, algorithm]
+import std / [os, osproc, strutils, random, times, parseopt, tables, algorithm, sequtils]
 
 type
   ExprKind = enum eLeaf, eBin, eCmp, eAnd, eOr, eNot, eCall, eChk, eTrue, eFalse
@@ -577,10 +579,7 @@ proc mutate(g: var Gen; c: Expr): Expr =
     if q < 0.3: c
     elif q < 0.5:
       cmp({"<": "<=", "<=": "<", ">": ">=", ">=": ">", "==": "<=", "!=": "<"}.toTable[c.str], l, r)
-    elif q < 0.7:
-      let k = num(g.pick([1, 1, 2, -1]))
-      cmp(c.str, bin("+", l, k), bin("+", r, k))
-    elif q < 0.85: cmp(c.str, bin(g.pick(["+", "-"]), l, num(1)), r)
+    elif q < 0.75: cmp(c.str, bin(g.pick(["+", "-"]), l, num(1)), r)
     else: cmp(c.str, l, bin(g.pick(["+", "-"]), r, num(1)))
   of eAnd, eOr:
     if q < 0.35: g.mutate(c.args[0])
@@ -623,29 +622,40 @@ proc refMut(g: var Gen): Node =
   elif g.nogrow == 0: simple(dst & " = Link(val: $1, next: " & src & ")", g.intExpr(1))
   else: simple(dst & " = nil")
 
-proc claim(g: var Gen): Expr =
-  ## A mutated guard in scope, a fact about a guarded index, an identity or a random condition.
+const NilClaims = false
+  ## `{.assume/assert/invariant: r != nil.}` (ptr or ref) followed by any call or
+  ## global write kills nimsem (bitabs `idx < t.vals.len`): from 2026-12-07 on it
+  ## took two thirds of the modules down, so no claim is a nil test until that is
+  ## fixed (planetis-m/nimony-bugs-fuzzers#126). Nil tests in `if` guards and the
+  ## not-nil dereference checks stay.
+
+proc mentionsNil(e: Expr): bool =
+  e.kind == eLeaf and e.str == "nil" or e.args.anyIt(mentionsNil(it))
+
+proc claim0(g: var Gen): Expr =
+  ## A mutated guard in scope, a nil test, a fact about a guarded index or a random condition.
   let q = g.roll
   if g.conds.len > 0 and q < 0.5: return g.mutate(g.pick(g.conds.last(4)))
-  if g.nonNil.len > 0 and q < 0.58: return g.nilCmp(g.pick(g.nonNil.last(3)), g.chance(0.75))
+  if NilClaims and g.nonNil.len > 0 and q < 0.58: return g.nilCmp(g.pick(g.nonNil.last(3)), g.chance(0.75))
   if g.guarded.len > 0 and q < 0.75:
     let (v, c) = g.pick(g.guarded.last(3))
     let hi = loHi(c)[1]
     let e = leaf(v)
-    return g.pick([cmp("<", e, hi), cmp("<=", bin("+", e, num(1)), hi), cmp(">", hi, num(0)), cmp(">", bin("-", hi, e), num(0)),
-      cmp(">=", bin("-", bin("-", hi, num(1)), e), num(0)), cmp(">=", e, num(0)), cmp("<", bin("+", e, num(1)), hi),
-      cmp("<", bin("-", bin("-", hi, num(1)), e), hi), cmp(">=", hi, num(1)), cmp(">", bin("+", e, num(1)), e),
-      cmp("<", bin("-", e, num(1)), e), cmp(">=", bin("*", e, num(2)), e), cmp("<=", bin("div", e, num(2)), e),
-      cmp("<", bin("mod", e, num(8)), num(8))])
-  if q < 0.85:
-    let e = g.intExpr(1)
-    if g.isA and g.chance(0.3):
-      return g.pick([cmp(">=", call("abs", e), num(0)), cmp(">=", call("abs", e), e), cmp("<=", bin("and", call("abs", e), num(7)), num(7))])
-    return g.pick([cmp(">", bin("+", e, num(1)), e), cmp(">=", bin("and", e, num(7)), num(0)), cmp("<=", bin("and", e, num(7)), num(7)),
-      cmp(">=", leaf(g.pick(g.seqs) & ".len"), num(0)), cmp("<=", call("min", e, num(7)), num(7)), cmp(">=", call("max", e, num(0)), num(0)),
-      cmp("<", bin("mod", e, num(8)), num(8)), cmp(">=", bin("mod", e, num(8)), num(0)), cmp("<=", bin("shr", e, num(1)), e),
-      cmp(">=", bin("div", e, num(2)), num(0))])
+    # The facts a guard gives, restated plainly. Rearranged forms (`hi - 1 - e >= 0`,
+    # `e * 2 >= e`) and identities (`e + 1 > e`, `min(e, 7) <= 7`) need algebra the
+    # prover does not do by design (llms#705: not planned): it rejects them, which
+    # settle then has to undo, and an unproven claim tests nothing.
+    return g.pick([cmp("<", e, hi), cmp("<=", bin("+", e, num(1)), hi), cmp(">", hi, num(0)),
+      cmp(">=", e, num(0)), cmp(">=", hi, num(1))])
   g.cond(1)
+
+proc claim(g: var Gen): Expr =
+  result = g.claim0
+  while not NilClaims and mentionsNil(result): result = g.claim0
+
+proc invClaim(g: var Gen): Expr =
+  ## A loop invariant, or nil for none.
+  if g.chance(0.35): g.claim else: nil
 
 proc indexing(g: var Gen): Node =
   ## A read or store `c[ie]`: an `idx` claim, usually near a guard that bounds the index.
@@ -789,7 +799,8 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
     return @[g.newCheck("rng", @[g.intExpr(1)], "result = takesRT($1)")]
   if g.chance(0.10):   # a barrier, then restate a guard in scope (true before the barrier)
     result = @[g.barrier]
-    if g.conds.len > 0: result.add g.newCheck("assert", @[g.pick(g.conds.last(4))])
+    let cs = g.conds.last(4).filterIt(NilClaims or not mentionsNil(it))
+    if cs.len > 0: result.add g.newCheck("assert", @[g.pick(cs)])
     return
   if q < 38:
     let c = g.claim
@@ -872,8 +883,8 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
                      args: @[e]))
     elif g.chance(0.15): test = conj(test, g.compare)
     # Inductive loop invariant: tests entry, back-edges (`continue`/end), and post-loop facts (incl. `break`).
-    let hasInv = g.chance(0.35)
-    let inv = if hasInv: g.claim else: nil
+    let inv = g.invClaim
+    let hasInv = inv != nil
     let invId = if hasInv: g.newId else: -1
     g.loops.add "while"
     if clean:
@@ -905,8 +916,8 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
       fmt = "for " & kv & " in countdown($1, $2):"
       ex = @[g.pick([bin("-", hi, num(1)), g.small]), g.pick([lo, num(0), num(1)])]
     # Generate invariant before `kv` is in scope: `kv` is not bound yet at the loop head.
-    let hasInv = g.chance(0.35)
-    let inv = if hasInv: g.claim else: nil
+    let inv = g.invClaim
+    let hasInv = inv != nil
     let invId = if hasInv: g.newId else: -1
     g.lets.add kv
     g.loops.add "for"
@@ -1204,6 +1215,22 @@ proc crashy(o: string): bool =
               "out of bounds", "signal", "[assert"]:
       if w in t: return true
 
+proc crashLine(o: string): string =
+  ## The line that names an internal failure, numbers as N, so that known.txt can tell crashes apart.
+  var l = ""
+  for x in o.splitLines:
+    let t = x.toLowerAscii
+    if "unhandled exception" in t or "[bug]" in t or "bug:" in t or "sigsegv" in t or "illegal storage" in t:
+      l = x.strip
+      break
+  if l == "":
+    for x in o.splitLines:
+      if crashy(x): (l = x.strip; break)
+  for c in l:
+    if c notin Digits: result.add c
+    elif not result.endsWith('N'): result.add 'N'
+  result.setLen min(result.len, 120)
+
 proc runOracle(src, name: string): Run =
   ## Compile in mode O and run; the program prints R/P/F <id> (reached/passed/failed) and W <id> <input>.
   let (rc, o) = build(src, name, "c")
@@ -1464,7 +1491,7 @@ proc soundBatch(seed: int): int =
   let (status, src, o) = settle(procs, nclaims, rejected)
   if status != "ok":
     discard report(if status == "crash": "crash" else: "odd", seed, 0,
-                   (if status == "crash": "crash" else: "odd:settle-" & status), src, o)
+                   (if status == "crash": "crash:" & crashLine(o) else: "odd:settle-" & status), src, o)
     return 1
   var owner = initTable[int, Node]()
   for p in procs:
