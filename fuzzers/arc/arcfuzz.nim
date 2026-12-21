@@ -21,8 +21,7 @@
 ## `--opt:speed`, each run under valgrind. Signatures: `err:MSG:CFG`,
 ## `leak:CFG`, `crash:CFG:...`, `cfail:CFG:...`, `vg:KIND:CFG`, and
 ## `diff:arc-vs-orc` (modulo counts) / `diff:arc-vs-arcopt` (exact). A program
-## the borrow rule refuses (a `lent` call on a location still read while the
-## location is taken by value) is skipped: nimony refuses it by design.
+## the borrow rule refuses (nim-lang/nimony#3241, by design) is skipped.
 ##
 ## The reducer keeps one proc, deletes statement chunks (halves .. single)
 ## and hoists compound bodies while one signature persists, rebuilding only
@@ -729,11 +728,8 @@ proc run(cmd: string; secs: int; dir = ""; errFile = ""): (string, int) =
   p.close
   result[0] = readFile(f)
 
-const Refused = "refused"  ## `check`'s only signature for a program the borrow rule refuses
-
-proc refusedBorrow(o: string): bool =
+proc refused(o: string): bool =
   ## every error in the build output `o` is the borrow rule's
-  result = false
   for l in o.splitLines:
     if "Error:" in l:
       if "is borrowed and cannot be " notin l: return false
@@ -759,11 +755,7 @@ proc check(src: string; cfgs: seq[string]; valgrind = true): (seq[string], strin
     if rc != 0 and "deps.nif" in o:   # known flake, re-run once
       removeDir dir
       (o, rc) = run(cmd, 300)
-    if rc != 0 and refusedBorrow(o):
-      # nimony refuses a location taken by value while a `lent` call on it is still
-      # read (nim-lang/nimony#3052, #3241): the generator makes that shape, the
-      # program is not a test. Every config would refuse it the same way.
-      return (@[Refused], "")
+    if rc != 0 and refused(o): return (@["refused"], "")
     if rc != 0 or not fileExists(exe):
       hit &"cfail:{cfg}:{normErr(o)}"
       details.add &"===== {cfg}\n{o.substr(o.len - 3000)}\n"
@@ -888,7 +880,6 @@ proc main() =
   createDir outDir
   let start = epochTime()
   var found = 0
-  var refused = 0
   for k in 0..<count:
     if minutes > 0 and epochTime() - start > minutes * 60:   # time budget used up
       count = k   # programs actually run, for the totals below
@@ -902,9 +893,8 @@ proc main() =
     if sig.len == 0:
       echo &"[{elapsed}s] seed {progSeed}: ok ({int(epochTime() - started)}s)"
       continue
-    if sig == @[Refused]:
-      inc refused
-      echo &"[{elapsed}s] seed {progSeed}: refused by the borrow rule"
+    if sig == @["refused"]:
+      echo &"[{elapsed}s] seed {progSeed}: refused"
       continue
     inc found
     echo &"[{elapsed}s] seed {progSeed}: " & sig.join(" ")
@@ -926,7 +916,7 @@ proc main() =
     let reduced = reduce()
     writeFile(dir / "reduced.nim", reduced)
     echo &"  reduced to {reduced.countLines} lines in {tests} tests: {dir}/reduced.nim"
-  echo &"{count} programs, {found} with findings, {refused} refused by the borrow rule, {int(epochTime() - start)}s -> {outDir}"
+  echo &"{count} programs, {found} with findings, {int(epochTime() - start)}s -> {outDir}"
   if found > 0: quit 1
 
 main()

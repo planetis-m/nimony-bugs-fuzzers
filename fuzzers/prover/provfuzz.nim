@@ -10,9 +10,8 @@
 ## `{.assert.}`, `{.assume.}`, `try`/`except`/`finally`, and shared state
 ## (globals, a threadvar, `var` params that the driver aliases, captured locals,
 ## a stashed address) with barriers that really write it. Claims come from the
-## guards in scope and the facts they give, in the plain shapes a deliberately
-## simple prover handles (no algebraic identities: llms#705), then mutated, so
-## true and false claims mix. Flavour A (seed mod 3 == 0)
+## guards in scope and the facts they give, in plain shapes (the prover does
+## no algebra by design, llms#705), then mutated, so true and false claims mix. Flavour A (seed mod 3 == 0)
 ## names shared state in claims and keeps the constructs of known bugs
 ## (for+break, negative `shr`, `abs`, `addr`); flavour C (seed mod 3 == 1)
 ## claims only owned locals and leaves those out: an unsound C finding is new.
@@ -46,7 +45,7 @@
 ## programs, finding, signature) go to `--out` (default `out/` next to the
 ## binary); compiles happen in `--work`/w<seed> (default `work/`).
 
-import std / [os, osproc, strutils, random, times, parseopt, tables, algorithm, sequtils]
+import std / [os, osproc, strutils, random, times, parseopt, tables, algorithm]
 
 type
   ExprKind = enum eLeaf, eBin, eCmp, eAnd, eOr, eNot, eCall, eChk, eTrue, eFalse
@@ -622,40 +621,26 @@ proc refMut(g: var Gen): Node =
   elif g.nogrow == 0: simple(dst & " = Link(val: $1, next: " & src & ")", g.intExpr(1))
   else: simple(dst & " = nil")
 
-const NilClaims = false
-  ## `{.assume/assert/invariant: r != nil.}` (ptr or ref) followed by any call or
-  ## global write kills nimsem (bitabs `idx < t.vals.len`): from 2026-12-07 on it
-  ## took two thirds of the modules down, so no claim is a nil test until that is
-  ## fixed (planetis-m/nimony-bugs-fuzzers#126). Nil tests in `if` guards and the
-  ## not-nil dereference checks stay.
+proc hasNil(e: Expr): bool =
+  if e.kind == eLeaf: return e.str == "nil"
+  for a in e.args:
+    if hasNil(a): return true
 
-proc mentionsNil(e: Expr): bool =
-  e.kind == eLeaf and e.str == "nil" or e.args.anyIt(mentionsNil(it))
-
-proc claim0(g: var Gen): Expr =
-  ## A mutated guard in scope, a nil test, a fact about a guarded index or a random condition.
+proc claim(g: var Gen): Expr =
+  ## A mutated guard in scope, a fact about a guarded index or a random condition.
+  ## No nil test until fuzzers#126 is fixed: `{.assert: r != nil.}` then a call kills nimsem.
   let q = g.roll
-  if g.conds.len > 0 and q < 0.5: return g.mutate(g.pick(g.conds.last(4)))
-  if NilClaims and g.nonNil.len > 0 and q < 0.58: return g.nilCmp(g.pick(g.nonNil.last(3)), g.chance(0.75))
+  if g.conds.len > 0 and q < 0.5:
+    let c = g.mutate(g.pick(g.conds.last(4)))
+    if not hasNil(c): return c
   if g.guarded.len > 0 and q < 0.75:
     let (v, c) = g.pick(g.guarded.last(3))
     let hi = loHi(c)[1]
     let e = leaf(v)
-    # The facts a guard gives, restated plainly. Rearranged forms (`hi - 1 - e >= 0`,
-    # `e * 2 >= e`) and identities (`e + 1 > e`, `min(e, 7) <= 7`) need algebra the
-    # prover does not do by design (llms#705: not planned): it rejects them, which
-    # settle then has to undo, and an unproven claim tests nothing.
+    # no rearranged forms (`hi - 1 - e >= 0`): the prover does no algebra by design (llms#705)
     return g.pick([cmp("<", e, hi), cmp("<=", bin("+", e, num(1)), hi), cmp(">", hi, num(0)),
       cmp(">=", e, num(0)), cmp(">=", hi, num(1))])
   g.cond(1)
-
-proc claim(g: var Gen): Expr =
-  result = g.claim0
-  while not NilClaims and mentionsNil(result): result = g.claim0
-
-proc invClaim(g: var Gen): Expr =
-  ## A loop invariant, or nil for none.
-  if g.chance(0.35): g.claim else: nil
 
 proc indexing(g: var Gen): Node =
   ## A read or store `c[ie]`: an `idx` claim, usually near a guard that bounds the index.
@@ -799,8 +784,9 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
     return @[g.newCheck("rng", @[g.intExpr(1)], "result = takesRT($1)")]
   if g.chance(0.10):   # a barrier, then restate a guard in scope (true before the barrier)
     result = @[g.barrier]
-    let cs = g.conds.last(4).filterIt(NilClaims or not mentionsNil(it))
-    if cs.len > 0: result.add g.newCheck("assert", @[g.pick(cs)])
+    if g.conds.len > 0:
+      let c = g.pick(g.conds.last(4))
+      if not hasNil(c): result.add g.newCheck("assert", @[c])
     return
   if q < 38:
     let c = g.claim
@@ -883,8 +869,8 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
                      args: @[e]))
     elif g.chance(0.15): test = conj(test, g.compare)
     # Inductive loop invariant: tests entry, back-edges (`continue`/end), and post-loop facts (incl. `break`).
-    let inv = g.invClaim
-    let hasInv = inv != nil
+    let hasInv = g.chance(0.35)
+    let inv = if hasInv: g.claim else: nil
     let invId = if hasInv: g.newId else: -1
     g.loops.add "while"
     if clean:
@@ -916,8 +902,8 @@ proc stmt(g: var Gen; depth: int): seq[Node] =
       fmt = "for " & kv & " in countdown($1, $2):"
       ex = @[g.pick([bin("-", hi, num(1)), g.small]), g.pick([lo, num(0), num(1)])]
     # Generate invariant before `kv` is in scope: `kv` is not bound yet at the loop head.
-    let inv = g.invClaim
-    let hasInv = inv != nil
+    let hasInv = g.chance(0.35)
+    let inv = if hasInv: g.claim else: nil
     let invId = if hasInv: g.newId else: -1
     g.lets.add kv
     g.loops.add "for"
@@ -1216,20 +1202,13 @@ proc crashy(o: string): bool =
       if w in t: return true
 
 proc crashLine(o: string): string =
-  ## The line that names an internal failure, numbers as N, so that known.txt can tell crashes apart.
-  var l = ""
-  for x in o.splitLines:
-    let t = x.toLowerAscii
-    if "unhandled exception" in t or "[bug]" in t or "bug:" in t or "sigsegv" in t or "illegal storage" in t:
-      l = x.strip
-      break
-  if l == "":
-    for x in o.splitLines:
-      if crashy(x): (l = x.strip; break)
-  for c in l:
-    if c notin Digits: result.add c
-    elif not result.endsWith('N'): result.add 'N'
-  result.setLen min(result.len, 120)
+  ## The first line `crashy` names, numbers as N: tells crashes apart in known.txt.
+  for l in o.splitLines:
+    if crashy(l):
+      for c in l.strip:
+        if c notin Digits: result.add c
+        elif not result.endsWith('N'): result.add 'N'
+      return result.substr(0, 119)
 
 proc runOracle(src, name: string): Run =
   ## Compile in mode O and run; the program prints R/P/F <id> (reached/passed/failed) and W <id> <input>.
