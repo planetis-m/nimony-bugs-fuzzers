@@ -423,9 +423,54 @@ proc normalize(l: string): string =
         b[1 ..< ^1].allCharsInSet(Letters + Digits):
       result = "mov " & a & "," & b[1 ..< ^1]
 
+proc isNop(s: string): bool =
+  ## `nop`, `lea r, [r]` (normalised to `mov r,r`), or a move of a 64-bit or xmm
+  ## register to itself, where nifasm may emit nothing
+  if s == "nop": return true
+  let sp = s.find(' ')
+  let c = s.find(',')
+  if sp < 0 or c < sp or s.find(',', c + 1) >= 0: return false
+  let (op, a, b) = (s[0 ..< sp], s[sp + 1 ..< c], s[c + 1 .. ^1])
+  a == b and (op == "mov" and a in R64 or op in ["movss", "movsd", "movaps", "movapd"])
+
+proc symbolizeBranches(ls: seq[(int, string)]; size: int): seq[string] =
+  ## A direct branch names its target as `@<k>`, the k-th instruction that is not a
+  ## no-op, or `@end`, instead of an address: a shorter encoding earlier in the
+  ## sequence (`shr eax,1` as D1, no pad REX before a RIP store) moves every
+  ## address after it, and nifasm drops self-moves. A target that is itself a
+  ## direct `jmp` is followed, as nifasm threads `jcc L0` to where `L0: jmp L1` goes.
+  var at: Table[int, int]   # address -> index in ls
+  var rank = newSeq[int](ls.len)
+  var k = 0
+  for i, (a, t) in ls:
+    at[a] = i
+    rank[i] = k
+    if not isNop(t): inc k
+  proc target(t: string): int =
+    ## the address of a direct branch `t`, or -1
+    let sp = t.find(' ')
+    if sp < 0 or t[0] notin {'j', 'c', 'l'} or not t.substr(sp + 1).startsWith("0x"): return -1
+    let op = t.substr(0, sp - 1)
+    if not (op[0] == 'j' or op == "call" or op.startsWith("loop")): return -1
+    try: result = parseHexInt(t.substr(sp + 1).split(' ')[0]) except ValueError: result = -1
+  for (a, t) in ls:
+    var d = target(t)
+    if d < 0:
+      result.add t
+      continue
+    var hops = 0
+    while d in at and hops < 4 and ls[at[d]][1].startsWith("jmp 0x"):
+      let d2 = target(ls[at[d]][1])
+      if d2 < 0 or d2 == d: break
+      d = d2
+      inc hops
+    let name = if d in at: "@" & $rank[at[d]] elif d == size: "@end" else: "@?" & $d
+    result.add t.substr(0, t.find(' ')) & name
+
 proc disasm(bs: seq[string]): seq[seq[string]] =
   ## one objdump call for all byte strings
   result = newSeq[seq[string]](bs.len)
+  var ls = newSeq[seq[(int, string)]](bs.len)
   var files: seq[string]
   var which: Table[string, int]
   for i, b in bs:
@@ -446,17 +491,11 @@ proc disasm(bs: seq[string]): seq[seq[string]] =
       if t2 < 0: continue
       var e = t1 - 1
       while e >= 0 and l[e] in Whitespace: dec e
-      if e >= 0 and l[e] == ':': result[cur].add normalize(l.substr(t2 + 1))
-
-proc isNop(s: string): bool =
-  ## `nop`, `lea r, [r]` (normalised to `mov r,r`), or a move of a 64-bit or xmm
-  ## register to itself, where nifasm may emit nothing
-  if s == "nop": return true
-  let sp = s.find(' ')
-  let c = s.find(',')
-  if sp < 0 or c < sp or s.find(',', c + 1) >= 0: return false
-  let (op, a, b) = (s[0 ..< sp], s[sp + 1 ..< c], s[c + 1 .. ^1])
-  a == b and (op == "mov" and a in R64 or op in ["movss", "movsd", "movaps", "movapd"])
+      if e >= 0 and l[e] == ':':
+        var a = -1
+        try: a = parseHexInt(l.substr(0, e - 1).strip) except ValueError: discard
+        ls[cur].add (a, normalize(l.substr(t2 + 1)))
+  for i in 0 ..< bs.len: result[i] = symbolizeBranches(ls[i], bs[i].len)
 
 proc immTooWide(c: Case): bool =
   ## an immediate that fits neither the signed nor the unsigned range of its
