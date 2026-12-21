@@ -5,6 +5,8 @@
 keepovf for sub-
 
 # --- backends (bfuzz) ---
+# planetis-m/nimony-bugs-llms#917: arm64 native -d:danger, signed `x mod 2^k` on int8/16/32 fails in nifasm
+tag=(csellt)
 # planetis-m/nimony-bugs-llms#222: LLVM "use of undefined value" (every LLVM program)
 use of undefined value '%L#'
 # planetis-m/nimony-bugs-fuzzers#57: JS/wasm with optimizer, folded keepovf operand crashes jorogumo
@@ -98,6 +100,12 @@ callee type not params at prog.nim(N; N): (i N)
 makes integer from pointer without a cast
 assigning to type ‘ID’ {aka ‘long int’} from type ‘ID’
 assigning to type ‘ID’ from type ‘long int’
+# 32-bit and ASCII-quote spellings of the same collision (cross runs: arm, i386, arm64)
+incompatible types when assigning to type
+# planetis-m/nimony-bugs-fuzzers#123: inline iterator with nested closures inlined in two scopes
+lambdalifting: no environment of
+# planetis-m/nimony-bugs-fuzzers#124: closure iterator, local capturing closure iterator in a `try` after a `yield`
+could not find symbol: `el.N
 # planetis-m/nimony-bugs-fuzzers#44: capturing an enclosing iterator's locals
 capturing the locals of an enclosing iterator is not supported
 could not find symbol: `this.
@@ -115,6 +123,9 @@ assigning to type ‘ID’ from type ‘ID’ {aka ‘long int’}
 assigning to type ‘ID’ from type ‘long long int’
 
 # --- nifasm (asmfuzz) ---
+# planetis-m/nimony-bugs-fuzzers#121: `jmp` on a register: unsigned crashes, 16/32-bit width ignored, `(jmp 0)` as `jmp rax`
+| (jmp (cast
+mismatch | (jmp 0)
 # planetis-m/nimony-bugs-fuzzers#74: div/idiv divisor in RDX (the hazard verdict exists only for this)
 hazard | 
 # planetis-m/nimony-bugs-llms#201: ALU immediate outside int32 crashes with RangeDefect
@@ -205,8 +216,13 @@ popcnt width must be
 leak:orc
 # planetis-m/nimony-bugs-fuzzers#47: lent call in a constructor dup'ed after its source moved
 err:dup from dead
-# planetis-m/nimony-bugs-fuzzers#114: lent call result dup'ed after a later argument moved its source
+# planetis-m/nimony-bugs-fuzzers#127: #114's refusal misses a `ref` object constructor in a `.raises`
+# routine: `Base(r: keep(takeLent(x), x))` compiles and reads `x` after it moved
 err:use of moved
+err:use of dead
+# not a bug: nimony#3052/#3241 refuse a location taken by value while a `lent` call on it
+# is still read; arcfuzz skips such programs, the other generators may still make one
+is borrowed and cannot be 
 
 # --- opt (optfuzz) ---
 # planetis-m/nimony-bugs-fuzzers#51 / #92: CSE keeps a load across an aliasing store (var/ptr params; addr of a local)
@@ -215,5 +231,8 @@ cse]
 mismatch [imi]
 
 # --- prover (provfuzz) ---
+# planetis-m/nimony-bugs-fuzzers#126: `{.assume/assert/invariant: r != nil.}` then a call or global
+# write kills nimsem; provfuzz makes no nil claims until it is fixed (`NilClaims`)
+crash:Error: unhandled exception: bitabs.nim(N; N) `idx < t.vals.len`
 # planetis-m/nimony-bugs-fuzzers#80: `addr p[].x` and similar rejected
 invalid expression for `addr` operation
