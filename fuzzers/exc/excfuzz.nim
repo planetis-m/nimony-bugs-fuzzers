@@ -82,6 +82,7 @@ var
   refExc: bool   ## ref-exception domain (E1..E3) instead of ErrorCode
   tokens, names: int  ## counters for fresh echo tokens and identifiers
   allow = ""
+  cfgs = @["c", "opt", "n"]  ## `--cfgs:c,opt` where the native backend does not support the target
 
 # ---- generator ----------------------------------------------------------------
 
@@ -759,6 +760,7 @@ proc main() =
     of "work": work = val
     of "budget": budget = parseInt(val)
     of "allow": allow = val
+    of "cfgs": cfgs = val.split(',')
     of "one": one = parseInt(val)
     else: quit "unknown option: " & key
   if one >= 0:
@@ -780,6 +782,7 @@ proc main() =
     var sigs: seq[string]
     var outputs: seq[string]
     for c in Cfgs:
+      if c[0] notin cfgs: continue
       let v = verdict(p, c[0])
       if v != "":
         sigs.add v

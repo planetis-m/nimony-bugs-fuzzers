@@ -435,6 +435,7 @@ var rng: Rand
 var counter: int               ## for fresh names
 var small: bool
 var avoid = ""
+var backends = @["c", "n"]  ## `--backends:c` where the native backend does not support the target
 
 proc fresh(p: string): string = inc counter; p & $counter
 proc chance(p: float): bool = rng.rand(1.0) < p
@@ -819,7 +820,7 @@ proc check(p: seq[Node]; expected: seq[string]; want = ""): seq[(string, string)
   ## (signature, detail) for every backend that disagrees with the model.
   let src = work / "prog.nim"
   writeFile(src, render(p))
-  for b in ["c", "n"]:
+  for b in backends:
     if want != "" and not want.startsWith(b & ":"): continue
     var (exe, o) = build(src, b)
     if exe == "" and "cannot open" in o and "deps.nif" in o: (exe, o) = build(src, b)  # known flake
@@ -901,6 +902,7 @@ proc main() =
     of "out": outDir = val
     of "work": work = val
     of "avoid": avoid = val
+    of "backends": backends = val.split(',')
     of "budget": budget = parseInt(val)
     of "noreduce": doReduce = false
     else: quit "unknown option: " & key
