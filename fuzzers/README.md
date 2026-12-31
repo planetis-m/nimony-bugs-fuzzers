@@ -12,6 +12,7 @@ For parallelism, run several processes with different `--seed` ranges and separa
 | `closures/` | `clofuzz.nim` | closures, iterators, lambda lifting | reference interpreter |
 | `exc/` | `excfuzz.nim` | exception / control-flow lowering | reference interpreter (try/finally semantics) |
 | `prover/` | `provfuzz.nim` | `staticContracts` prover soundness | proved claims tested at run time |
+| `borrow/` | `borrowpairs.nim` | borrow checker | the same program written another way gets the same verdict; a safe twin compiles |
 | `nifasm/` | `asmfuzz.nim` | nifasm x86-64 encoder | GNU `as` + objdump |
 
 Each `findings/` holds the write-ups (`NN.md`) and minimized repros of the original 45-minute campaigns

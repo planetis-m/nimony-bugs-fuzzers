@@ -226,6 +226,25 @@ err:use of dead
 # is still read; arcfuzz skips such programs, the other generators may still make one
 is borrowed and cannot be 
 
+# --- borrow (borrowpairs) ---
+# planetis-m/nimony-bugs-llms#1508: a loop over a string does not borrow it
+hole[loop elem=text]
+# planetis-m/nimony-bugs-llms#981: an iterator with an openArray parameter does not borrow its argument
+hole[loop source=iterator]
+hole[loop source=closure-iterator]
+# planetis-m/nimony-bugs-llms#1509: a view assigned to a global borrows nothing
+hole[view binding=rebound scope=module]
+# planetis-m/nimony-bugs-llms#1510: a tuple assignment is not checked against borrows
+hole[view write=tuple]
+hole[loop write=tuple]
+# planetis-m/nimony-bugs-llms#1253: the call-site alias check misses a converted distinct variable
+hole[call owner=distinct]
+# planetis-m/nimony-bugs-llms#1511: the call-site alias check misses a var openArray parameter
+hole[call callee=open-array]
+# planetis-m/nimony-bugs-llms#1521: the call-site alias check ignores var T results (s[0] is one)
+hole[call path1=result]
+hole[call first=element]
+
 # --- opt (optfuzz) ---
 # planetis-m/nimony-bugs-fuzzers#51 / #92: CSE keeps a load across an aliasing store (var/ptr params; addr of a local)
 cse]

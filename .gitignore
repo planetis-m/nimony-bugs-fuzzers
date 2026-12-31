@@ -1,6 +1,7 @@
 # built fuzzer binaries
 fuzzers/arc/arcfuzz
 fuzzers/backends/bfuzz
+fuzzers/borrow/borrowpairs
 fuzzers/closures/clofuzz
 fuzzers/exc/excfuzz
 fuzzers/nifasm/asmfuzz
