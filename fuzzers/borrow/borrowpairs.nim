@@ -1,8 +1,9 @@
 ## Borrow checker fuzzer for Nimony: does the checker refuse a program in every way it can be written?
 ##
-## A case is a family (an aliased view, a loop, a call with two overlapping arguments) and
-## the choices in which it differs from the family's base: how the location is written to,
-## where it lives, whether it is reached through a routine that returns `var T`, and so on.
+## A case is a family (an aliased view, a loop, a call with two overlapping arguments, an argument
+## that waits for a later one, a tuple assignment that moves its own destination) and the choices
+## in which it differs from the family's base: how the location is written to, where it lives,
+## whether it is reached through a routine that returns `var T`, and so on.
 ## No choice changes what the borrow rules say, so the checker must refuse all of them.
 ##
 ## Oracle: each case is rendered twice and judged by `nimony check`. The unsafe program writes
@@ -27,8 +28,9 @@ import std / [os, osproc, strutils, random, times, strformat, parseopt, sets, ta
 type
   Family = enum
     ## famView: a view is alive. famLoop: a loop runs. famCall: two arguments of
-    ## one call overlap.
-    famView = "view", famLoop = "loop", famCall = "call"
+    ## one call overlap. famPending: an argument is evaluated, then a later one
+    ## writes. famStore: the value of an assignment moves what its destination is in.
+    famView = "view", famLoop = "loop", famCall = "call", famPending = "pending", famStore = "store"
   Dim = tuple[name: string, options: seq[string]]  ## the first option is the base
   Change = tuple[dim, option: string]
   Case = object
@@ -52,7 +54,13 @@ const
                (name: "second", options: @["value", "var"]),
                (name: "scope", options: @["proc", "module"]), (name: "owner", options: Owners),
                (name: "path1", options: @["direct", "result"]),
-               (name: "path2", options: @["direct", "result", "variable-index"])]]
+               (name: "path2", options: @["direct", "result", "variable-index"])],
+    famPending: @[(name: "scope", options: @["proc", "module"]), (name: "owner", options: Owners),
+                  (name: "write", options: Writes)],
+    # No plain `o[0] = grow(o)`: there the value is computed first, which is safe.
+    famStore: @[(name: "target", options: @["tuple", "tuple-second", "nested"]),
+                (name: "elem", options: @["ints", "strings"]), (name: "value", options: @["call", "expression"]),
+                (name: "scope", options: @["proc", "module"]), (name: "owner", options: Owners)]]
 
 proc pick(c: Case; dim: string): string =
   ## The option of c for dim: its change, or the base.
@@ -213,17 +221,50 @@ proc callCase(c: Case; safe: bool): Parts =
     else: place(c, t, second) & "[0]"
   result.body = @["put(" & a & ", " & b & ")"]
 
+proc pendingCase(c: Case; safe: bool): Parts =
+  let t = text("strings")
+  result = start(c, t)
+  let change = result.write(c, t)
+  result.decls.add "proc show(x: " & t.elem & "; k: int) = echo x"
+  let a = place(c, t, "o") & "[0]"
+  result.body = if safe: @[change, "show(" & a & ", 1)"] else: @["show(" & a & ", (" & change & "; 1))"]
+
+proc storeCase(c: Case; safe: bool): Parts =
+  let t = text(c.pick("elem"))
+  result = start(c, t)
+  let loc = place(c, t, "o")
+  let item = if t.elem == "int": "7" else: "\"a third string, long enough for the heap\""
+  var value = "(" & loc & " = " & t.fresh & "; " & item & ")"
+  if c.pick("value") == "call":
+    result.decls.add "proc grow(x: var " & t.typ & "): " & t.elem & " =\n  x = " & t.fresh & "\n  result = " & item
+    value = "grow(" & loc & ")"
+  if safe:
+    result.body.add "let g = " & value
+    value = "g"
+  let dest = loc & "[0]"
+  let target = c.pick("target")
+  result.setup.add "var n = 0"
+  if target == "nested": result.setup.add "var m = 0"
+  result.body.add(
+    case target
+    of "tuple": "(" & dest & ", n) = (" & value & ", 1)"
+    of "tuple-second": "(n, " & dest & ") = (1, " & value & ")"
+    else: "(n, (m, " & dest & ")) = (1, (2, " & value & "))")
+  result.body.add "echo " & dest
+
 proc render(c: Case; safe: bool): string =
   let p = case c.family
           of famView: viewCase(c, safe)
           of famLoop: loopCase(c, safe)
           of famCall: callCase(c, safe)
+          of famPending: pendingCase(c, safe)
+          of famStore: storeCase(c, safe)
   var lines = @["# " & c.name & (if safe: " (safe twin)" else: ""), "import std/syncio"]
   lines.add p.decls
   if c.pick("scope") == "module":
     lines.add p.setup & p.body
   elif c.pick("owner") == "param":
-    let t = text(if c.family == famCall: "strings" else: c.pick("elem"))
+    let t = text(if c.family in {famCall, famPending}: "strings" else: c.pick("elem"))
     lines.add "proc run(o: var " & t.typ & ") ="
     for s in p.setup[1 .. ^1] & p.body: lines.add "  " & s
     lines.add ["proc main =", "  " & p.setup[0], "  run(o)", "main()"]
