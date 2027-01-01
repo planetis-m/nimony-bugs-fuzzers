@@ -149,6 +149,8 @@ jobs:
           # 4 GiB address-space cap per process (children inherit it), as the old prover had.
           - { name: prover,   src: prover/provfuzz,  os: linux, arch: amd64, runner: ubuntu-latest, args: '--nimony:$N',
               pre: 'prlimit --as=4294967296' }
+          # Finite: stops after its 1287 cases, minutes before the others.
+          - { name: borrow,   src: borrow/borrowpairs, os: linux, arch: amd64, runner: ubuntu-latest, args: '--nimony:$N' }
           # The other native code generators, C as the oracle.
           - { name: backends-linux-arm64,   src: backends/bfuzz, os: linux,   arch: arm64, runner: ubuntu-26.04-arm, args: '--nimony:$N' }
           - { name: backends-windows-amd64, src: backends/bfuzz, os: windows, arch: amd64, runner: windows-latest,   args: '--nimony:$N --backends:c,n' }
